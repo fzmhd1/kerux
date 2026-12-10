@@ -1,0 +1,12 @@
+name: pr-review-nudges
+kind: signal
+title: Pull requests waiting for review
+summary: Posts only when the set of open PRs awaiting review changes — new ones, or ones that have waited too long.
+schedule: "every 30m"
+monitor: github_pulls
+args_hint: "--repo <owner/name> [--repo <owner/name> …] [--review-requested <user-or-team>] [--label <name>]"
+needs: [github]
+prompt: |
+  The set of open pull requests awaiting review has changed. Post a short update for this channel:
+  which PRs are new, which have been waiting more than two working days (name the requested reviewers),
+  and which left the list. One line per PR with a link. No commentary beyond that.

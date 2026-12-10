@@ -1,0 +1,13 @@
+name: personal-digest
+kind: duty
+title: Personal morning digest (DM)
+summary: >-
+  A private morning note for one person — reviews they owe, tickets assigned to them, alarms on their services.
+  Add it with a user ID (U…) as the channel.
+schedule: "30 8 * * 1-5"
+needs: [github, atlassian]
+prompt: |
+  This is a private digest for the person you are messaging. Tell them, briefly: pull requests waiting on
+  their review; pull requests of theirs with new comments or approvals; tickets assigned to them that are due
+  this week or newly blocked. One line each with links; skip empty sections. If nothing needs them, say so in
+  one friendly line.

@@ -1,0 +1,12 @@
+name: incident-watch
+kind: signal
+title: CloudWatch alarms in ALARM
+summary: Speaks only when an alarm enters or leaves ALARM; explains what the alarm measures and what to check first.
+schedule: "every 5m"
+monitor: cloudwatch_alarms
+args_hint: "[--region <aws-region>] [--prefix <alarm-name-prefix>]   (optional)"
+needs: [aws]
+prompt: |
+  The set of CloudWatch alarms in ALARM state changed. For each alarm that is newly firing: say what it measures,
+  the current value versus threshold, the resource involved, and the first two things an on-call engineer should
+  check. For alarms that recovered, one line each. Keep it under ten lines; link the alarm.

@@ -73,6 +73,7 @@ tests/                          schema tests for the connector catalog
 - [Architecture](docs/architecture.md)
 - [Quickstart](docs/quickstart.md) · [Slack app setup](docs/slack-app.md) · [AWS deployment](docs/aws-deployment.md) · [Local hosting (laptop · SSD · home box)](docs/local-hosting.md)
 - [Connectors](docs/connectors.md) · [Automations](docs/automations.md) · [Network: Tailscale (design)](docs/network-tailscale.md) · [IDE access (ACP)](docs/ide-access.md) · [Workspaces (design)](docs/workspaces.md) · [Security](docs/security.md) · [Operations](docs/operations.md)
+- [Slack as the control surface](docs/slack-control.md) — status card, Allow button for newcomers, blueprints, slash policy
 - [Make it yours](docs/customizing.md) · [Privacy](PRIVACY.md)
 
 ## Relationship to Hermes Agent

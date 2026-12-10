@@ -1,0 +1,13 @@
+name: standup-digest
+kind: duty
+title: Morning stand-up digest
+summary: Every weekday morning, one message with what changed since yesterday across the team's repos and tickets.
+schedule: "0 9 * * 1-5"
+needs: [github, atlassian]
+prompt: |
+  Prepare the team's morning digest for this channel. Look back 24 hours (72 on Monday):
+  - pull requests opened, merged, or waiting on review for more than a day, with owners;
+  - tickets that moved to Done or became blocked;
+  - anything on fire (alarms, failed deploys) if you can see it.
+  Group by repo/project, one line per item with a link. If nothing changed, say so in one line.
+  Ground every item in a connector result — never invent activity.

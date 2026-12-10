@@ -127,7 +127,9 @@ Facts the plan relies on, with where they come from. Anything not listed here is
 - No telemetry, analytics, crash reporting or phone-home of any kind — permanently (D19, `PRIVACY.md`).
 - No fork or patch of Hermes Agent; if Hermes lacks something, open an upstream issue and work around via config.
   Open upstream requests: a configurable name for the `/hermes` umbrella slash command (`plugins/platforms/slack/adapter.py`
-  pins `^/hermes$`); a `--name` for the gateway service unit. Until then Kerux wraps both.
+  pins `^/hermes$`); a `--name` for the gateway service unit; a way for a deployment to demote aliases at Slack's
+  50-slash cap so a plugin command (`/kerux`) can surface natively (`commands_platforms.slack_native_slashes` ranks
+  plugin commands last). Until then Kerux wraps the first two and reaches the third as `/hermes kerux …`.
 - No custom web UI; Hermes' Desktop/dashboard remain optional and are not exposed by the AWS stack.
 - No Terraform/Pulumi in v0.1 (Phase 5); no Kubernetes.
 
@@ -197,7 +199,13 @@ Tasks
    go through Slack or SSH), deny-by-default ACL snippet, `kerux doctor` reachability checks. Agent→machine
    Tailscale SSH (`tailnet-exec` skill) is opt-in per machine and approval-gated.
 7. **In-Slack onboarding** (D17): the `kerux-onboarding` skill drives first contact — discover, grant, verify,
-   fix; extend `kerux doctor --json` so the bot reads structured state; `kerux allow @user` helper.
+   fix. **Implemented 2026-12-10 as the Kerux engine plugin** (`plugin/kerux`, `docs/slack-control.md`): read-only
+   `kerux_status` tool + `/hermes kerux status` card; *someone new is knocking* → operators get Allow/Ignore
+   buttons wired to the engine's pairing store; `/hermes kerux allow @user`; `kerux allow U…` on the host;
+   per-platform slash policy (operators = `allow_admin_from`, everyone else the profile's
+   `user_allowed_commands`). Verified by loading the plugin through the engine's own plugin manager (command,
+   tool, hook, both action handlers registered) and a fake-Slack test suite; live button round-trips need the
+   dev workspace.
    Exit criterion: on a dev workspace, "list open PRs in <repo>" and "what's in ticket X" answer correctly with
    read-only tokens; a write attempt produces an approval tap and denial is honoured; an editor opens a chat with
    the host agent without shell tools exposed; a fresh operator connects GitHub end-to-end guided only by the bot.
@@ -216,6 +224,10 @@ Tasks
    `~/.hermes/scripts/kerux-monitors/`): GitHub open PRs/review requests, Jira JQL result set, CloudWatch alarms
    in ALARM, generic URL status (via `--monitor-url`). Verify: the agent runs only when a monitor's output
    changes and posts the diff-aware summary; unchanged ticks are silent.
+   **Blueprints shipped** (`automations/blueprints/`, `kerux blueprint list|show|add`): standup-digest,
+   pr-review-nudges, incident-watch, oncall-handoff, release-notes, personal-digest (DM); `--at` moves a duty's
+   time, `--args` passes monitor arguments (refused with the exact hint when missing); operator recipes in
+   `<data dir>/kerux-blueprints/` override by name.
 3. **Follow-through** — evaluate Hermes goals / `delegate_task` / deliverable mode for channel-originated tasks;
    add a report-back template to the persona ("what was done, what is next, what needs a human").
 4. **Team rules and shared context** — `profile/TEAM.md` template ("how this team works": repos, environments,

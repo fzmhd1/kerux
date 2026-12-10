@@ -1,0 +1,10 @@
+name: oncall-handoff
+kind: duty
+title: On-call handoff summary
+summary: A daily summary of the last 24 hours of alarms, incidents and open follow-ups for the person taking over.
+schedule: "0 8 * * *"
+needs: [aws, atlassian]
+prompt: |
+  Write the on-call handoff for the last 24 hours: alarms that fired (with duration and whether they recovered),
+  incidents or tickets opened, anything still unresolved, and known risky changes scheduled today.
+  Lead with what the incoming person must watch. Facts only, from connector results, with links.

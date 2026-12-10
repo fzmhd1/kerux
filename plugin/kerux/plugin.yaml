@@ -1,0 +1,9 @@
+name: kerux
+version: 0.1.0
+description: >
+  Kerux control surface inside Slack: /kerux status (one card: gateway, connectors, duties and signals,
+  backups, data disk, privacy pins), an Allow/Ignore button for teammates who message the bot before they
+  are on the allow-list, and the blueprint catalog of ready-made automations. Nothing here phones home.
+author: "The Kerux Authors"
+provides_hooks:
+  - pre_gateway_dispatch

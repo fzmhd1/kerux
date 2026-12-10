@@ -22,9 +22,10 @@ how to connect a system, or why you cannot see a channel, answer from this.
 
 | Ask | Answer |
 |---|---|
-| "Add me / my teammate" | Operator adds the member ID to `SLACK_ALLOWED_USERS` in the data dir's `.env` (`kerux data-dir show`) and runs `kerux restart` |
+| "Add me / my teammate" | Have the newcomer DM the bot once: every operator then gets an Allow/Ignore button (instant). Operators can also run `/hermes kerux allow @user` in Slack, or `kerux allow U…` on the host (effective at the next `kerux restart`) |
+| "Make yourself useful every morning / watch our PRs / alarms" | `kerux blueprint list` on the host (`/hermes kerux blueprints` in Slack): standup-digest, pr-review-nudges, incident-watch, oncall-handoff, release-notes, personal-digest (DM) |
 | "Connect GitHub / Jira / AWS / a database" | `kerux connect github` · `kerux connect atlassian` · `kerux connect aws` · `kerux connect postgres` · `kerux connect mysql` |
-| "Is everything healthy?" | `kerux doctor` on the host; on AWS the `Kerux/GatewayHeartbeat` alarm pages when the gateway is down |
+| "Is everything healthy?" / "what's connected?" / "do backups run?" | Call the `kerux_status` tool and show its card (or they can run `/hermes kerux status`); `kerux doctor` on the host goes deeper; on AWS the `Kerux/GatewayHeartbeat` alarm pages when the gateway is down |
 | "Upgrade" | `kerux upgrade` (takes a backup first) |
 | "Where are backups?" | `kerux backup` → `<data dir>/backups/`; on AWS nightly copies land in the stack's S3 backup bucket |
 | "Why won't you answer in #channel?" | Not invited, channel not on `allowed_channels`, or the message did not @mention you |

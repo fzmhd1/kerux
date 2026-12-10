@@ -42,6 +42,15 @@ platforms:
     reply_to_mode: "first"
     typing_status_text: "is working…"
     extra:
+      # Slash-command access (second axis beside the allow-list). `kerux apply-profile` fills allow_admin_from /
+      # group_allow_admin_from with the operators (KERUX_OPERATORS, else the installer); everyone else allow-listed
+      # may run only these session-scoped commands plus /help and /whoami. Model, approvals, yolo, restart,
+      # reload, sethome, personality, kanban, curator and the automation editors stay with operators.
+      user_allowed_commands: &kerux_user_commands
+        [start, new, reset, save, retry, undo, title, branch, fork, compress, compact, rollback, stop, approve,
+         deny, bg, btw, agents, tasks, queue, q, steer, goal, loop, plan, context, resume, reasoning, busy, memory,
+         usage, footer, kerux]
+      group_user_allowed_commands: *kerux_user_commands
       reply_in_thread: true
       reply_broadcast: false
       unfurl_links: false

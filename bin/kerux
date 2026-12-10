@@ -28,6 +28,9 @@
 #   duty list|run|pause|resume|remove <name>
 #   signal add <name> --every <schedule> --channel <id> --monitor <script> [--args "…"] | --monitor-url <url> "<prompt>"
 #   signal list|run|pause|resume|remove <name>         signal task: the agent runs only when the monitor's output changes
+#   blueprint list | show <name> | add <name> --channel <C…|U…> [--at HH:MM] [--tz TZ] [--as <job>] [--args "…"] [--paused]
+#                        ready-made duties/signals (automations/blueprints/); personal digests use a U… channel
+#   allow <U…>           add a Slack member to the allow-list (operators can also press Allow in Slack)
 #   version
 set -euo pipefail
 
@@ -295,7 +298,48 @@ cmd_apply_profile() {
   ok "skills installed under $HERMES_HOME/skills/kerux/"
   install_monitors
   ok "signal monitors installed under $MONITORS_DIR/"
+  install_plugin
   ensure_env_file
+  set_slash_admins
+}
+
+# Operators get every slash command; everyone else gets the profile's user_allowed_commands. The admin lists are
+# per deployment (member IDs), so they are filled here — only when the operator has not set them already.
+set_slash_admins() {
+  local ops; ops="$(get_env KERUX_OPERATORS)"; ops="${ops:-$(get_env SLACK_ALLOWED_USERS | cut -d, -f1)}"
+  [[ -n "$ops" ]] || return 0
+  local tmp; tmp="$(mktemp "${TMPDIR:-/tmp}/kerux-admins.XXXXXX.json")"
+  "$(hermes_python)" - "$CONFIG_FILE" "$ops" "$tmp" <<'PY'
+import json, sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1])) or {}
+extra = (((cfg.get("platforms") or {}).get("slack") or {}).get("extra") or {})
+ops = [o.strip() for o in sys.argv[2].split(",") if o.strip()]
+patch = {k: ops for k in ("allow_admin_from", "group_allow_admin_from") if not extra.get(k)}
+json.dump({"platforms": {"slack": {"extra": patch}}} if patch else {}, open(sys.argv[3], "w"))
+print(",".join(patch) if patch else "")
+PY
+  if [[ -s "$tmp" && "$(cat "$tmp")" != "{}" ]]; then
+    merge_config "$tmp" && ok "slash-command operators: $ops (platforms.slack.extra.allow_admin_from)"
+  fi
+  rm -f "$tmp"
+}
+
+# The Kerux plugin (plugin/kerux) gives Slack the /kerux command, the status card and the Allow button for
+# newcomers. It is a normal engine plugin under $HERMES_HOME/plugins/, enabled through the engine's own list.
+install_plugin() {
+  mkdir -p "$HERMES_HOME/plugins"
+  rm -rf "$HERMES_HOME/plugins/kerux"
+  cp -R "$KERUX_HOME/plugin/kerux" "$HERMES_HOME/plugins/kerux"
+  rm -rf "$HERMES_HOME/plugins/kerux/__pycache__"
+  "$(any_python)" - "$HERMES_HOME/kerux.json" "$KERUX_HOME" "$KERUX_STATE_DIR" "$KERUX_VERSION" <<'PY'
+import json, sys
+json.dump({"kerux_home": sys.argv[2], "state_dir": sys.argv[3], "version": sys.argv[4]}, open(sys.argv[1], "w"), indent=1)
+PY
+  if hermes plugins enable kerux >/dev/null 2>&1; then
+    ok "Slack control surface installed (/kerux, status card, Allow button) — restart the gateway to load it: kerux restart"
+  else
+    warn "plugin copied to $HERMES_HOME/plugins/kerux but 'hermes plugins enable kerux' failed — run: kerux engine plugins enable kerux"
+  fi
 }
 
 cmd_connect() {
@@ -572,7 +616,7 @@ cmd_heartbeat() {
     --dimensions "Stack=$stack"
 }
 
-usage() { sed -n '2,31p' "$SELF" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,34p' "$SELF" | sed 's/^# \{0,1\}//'; }
 
 # ---------- data dir (option B: everything on a chosen disk) ----------
 any_python() {  # stdlib-only helpers: Hermes' Python when present, else the system python3 (works before Hermes is installed)
@@ -1009,6 +1053,109 @@ parse_automation_opts() {
   [[ -n "$A_CHANNEL" ]] || die "--channel <C…|U…> is required (Slack ID; copy it from the channel's details pane)"
 }
 
+# ---------- blueprints: ready-made duties and signals ----------
+BLUEPRINTS_SRC="$KERUX_HOME/automations/blueprints"
+BLUEPRINTS_USER="$HERMES_HOME/kerux-blueprints"     # operator-added recipes override shipped ones by name
+
+blueprint_file() {  # blueprint_file <name> → path or nothing
+  local n="$1" c
+  for c in "$BLUEPRINTS_USER/$n.yaml" "$BLUEPRINTS_SRC/$n.yaml"; do [[ -f "$c" ]] && { printf '%s\n' "$c"; return; }; done
+  return 1
+}
+
+# blueprint_fields <file> — sets B_KIND B_SCHEDULE B_MONITOR B_ARGS_HINT B_PROMPT B_TITLE
+# (fields come from python separated by ASCII unit separators, which never occur in YAML text)
+blueprint_fields() {
+  local out us=$'\x1f'
+  out="$("$(hermes_python)" - "$1" <<'PY'
+import sys, yaml
+b = yaml.safe_load(open(sys.argv[1])) or {}
+fields = [b.get("kind", "duty"), b.get("schedule", ""), b.get("monitor", ""), b.get("args_hint", ""), b.get("prompt", ""), b.get("title", b.get("name", ""))]
+sys.stdout.write("\x1f".join(str(f).strip() for f in fields))
+PY
+)"
+  IFS="$us" read -r -d '' B_KIND B_SCHEDULE B_MONITOR B_ARGS_HINT B_PROMPT B_TITLE <<< "$out" || true
+  B_TITLE="${B_TITLE%$'\n'}"
+}
+
+cmd_blueprint() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    list|ls)
+      "$(hermes_python)" - "$BLUEPRINTS_SRC" "$BLUEPRINTS_USER" <<'PY'
+import glob, os, sys, yaml
+seen = {}
+for d in sys.argv[1:]:
+    for f in sorted(glob.glob(os.path.join(d, "*.yaml"))):
+        try:
+            b = yaml.safe_load(open(f)) or {}
+        except Exception:
+            continue
+        if b.get("name") and b.get("prompt"):
+            seen[b["name"]] = (b, "operator" if d == sys.argv[2] else "shipped")
+print(f"{'NAME':<18} {'KIND':<7} {'SCHEDULE':<14} {'NEEDS':<18} TITLE")
+for name, (b, src) in sorted(seen.items()):
+    hint = f"   needs --args \"{b['args_hint']}\"" if b.get("args_hint") and "(optional)" not in b["args_hint"] else ""
+    print(f"{name:<18} {b.get('kind','duty'):<7} {str(b.get('schedule','')):<14} {','.join(b.get('needs') or []):<18} {b.get('title','')}" + ("  [operator]" if src == "operator" else "") + hint)
+print("\nadd one:  kerux blueprint add <name> --channel <C…|U…> [--at HH:MM] [--tz TZ] [--as <job-name>]")
+PY
+      ;;
+    show)
+      local f; f="$(blueprint_file "${1:-}")" || die "no blueprint named '${1:-}' (kerux blueprint list)"
+      cat "$f" ;;
+    add)
+      local name="${1:-}"; [[ -n "$name" && "$name" != -* ]] || die "usage: kerux blueprint add <name> --channel <C…|U…> [--at HH:MM] [--tz TZ] [--as <job-name>] [--paused]"
+      shift
+      local f channel="" at="" job="" margs_str="" ; local -a extra=()
+      f="$(blueprint_file "$name")" || die "no blueprint named '$name' (kerux blueprint list)"
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --channel|--to) channel="${2:?}"; shift 2 ;;
+          --at)           at="${2:?}"; shift 2 ;;
+          --as|--name)    job="${2:?}"; shift 2 ;;
+          --args)         margs_str="${2:?}"; shift 2 ;;
+          --tz|--timezone) extra+=(--tz "${2:?}"); shift 2 ;;
+          --paused)       extra+=(--paused); shift ;;
+          --model)        extra+=(--model "${2:?}"); shift 2 ;;
+          *) die "unknown option '$1'" ;;
+        esac
+      done
+      [[ -n "$channel" ]] || die "--channel <C…|U…> is required (a U… ID makes it a private DM digest)"
+      blueprint_fields "$f"
+      [[ -n "$B_PROMPT" ]] || die "blueprint '$name' has no prompt"
+      job="${job:-$name}"
+      local schedule="$B_SCHEDULE"
+      if [[ -n "$at" ]]; then
+        [[ "$B_KIND" == duty ]] || die "--at only applies to duties (signals poll on an interval)"
+        [[ "$at" =~ ^([01][0-9]|2[0-3]):([0-5][0-9])$ ]] || die "--at must be HH:MM (24h)"
+        # keep the blueprint's day fields, replace minute and hour
+        schedule="$((10#${BASH_REMATCH[2]})) $((10#${BASH_REMATCH[1]})) $(awk '{print $3, $4, $5}' <<< "$B_SCHEDULE")"
+      fi
+      log "Blueprint '$B_TITLE' → $B_KIND '$job' every '$schedule' → $channel"
+      if [[ "$B_KIND" == signal ]]; then
+        [[ -n "$B_MONITOR" ]] || die "blueprint '$name' is a signal but names no monitor"
+        if [[ -z "$margs_str" && -n "$B_ARGS_HINT" && "$B_ARGS_HINT" != *"(optional)"* ]]; then
+          die "blueprint '$name' needs monitor arguments:  --args \"$B_ARGS_HINT\""
+        fi
+        local -a margs=(--monitor "$B_MONITOR"); [[ -n "$margs_str" ]] && margs+=(--args "$margs_str")
+        cmd_signal add "$job" --every "$schedule" --channel "$channel" "${margs[@]}" ${extra[@]+"${extra[@]}"} -- "$B_PROMPT"
+      else
+        cmd_duty add "$job" --every "$schedule" --channel "$channel" ${extra[@]+"${extra[@]}"} -- "$B_PROMPT"
+      fi ;;
+    *) die "usage: kerux blueprint list | show <name> | add <name> --channel <id> [--at HH:MM] [--tz TZ] [--as <job>] [--paused]" ;;
+  esac
+}
+
+# kerux allow <U…> — append a member to SLACK_ALLOWED_USERS (host side; operators get an instant Allow button in Slack)
+cmd_allow() {
+  local uid="${1:-}"
+  [[ "$uid" =~ ^U[A-Z0-9]{6,}$ ]] || die "usage: kerux allow <U…>  (Slack member ID: profile → ⋮ → Copy member ID)"
+  local cur; cur="$(get_env SLACK_ALLOWED_USERS)"
+  case ",$cur," in *",$uid,"*) ok "$uid is already allow-listed"; return 0 ;; esac
+  set_env SLACK_ALLOWED_USERS "${cur:+$cur,}$uid"
+  ok "$uid added to SLACK_ALLOWED_USERS — takes effect on the next start: kerux restart"
+}
+
 cmd_duty() {
   local sub="${1:-}"; shift || true
   case "$sub" in
@@ -1104,6 +1251,8 @@ main() {
     heartbeat)     cmd_heartbeat "$@" ;;
     duty)          cmd_duty "$@" ;;
     signal)        cmd_signal "$@" ;;
+    blueprint|blueprints) cmd_blueprint "$@" ;;
+    allow)         cmd_allow "$@" ;;
     version|-v|--version) cmd_version ;;
     ""|help|-h|--help) usage ;;
     *) die "unknown command '$cmd' (kerux help)" ;;

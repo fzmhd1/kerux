@@ -16,7 +16,9 @@ so a modified Kerux is simply yours.
 | Add a system the bot can reach | `connectors/<name>/connector.yaml` (+ optional `SKILL.md`) | Validate with `scripts/lint.sh`; then `kerux connect <name>`. Any MCP server works: stdio or HTTP |
 | Allow writes somewhere | `kerux connect <name> --allow-writes` | Still approval-gated while `trust: untrusted` |
 | Teach the bot a procedure | a skill directory under `<home>/skills/` (`SKILL.md`) or `profile/skills/` in your fork | Skills load only when relevant; keep them imperative |
-| Make the bot proactive | `kerux duty add …`, `kerux signal add …`; new monitors in `automations/monitors/` | Monitors are stdlib Python with one contract: byte-stable output |
+| Make the bot proactive | `kerux blueprint add <name>` from the catalog, or `kerux duty add …` / `kerux signal add …`; your own recipes in `<data dir>/kerux-blueprints/`; new monitors in `automations/monitors/` | Monitors are stdlib Python with one contract: byte-stable output |
+| Decide who may run which slash commands | `platforms.slack.extra.user_allowed_commands` (profile) and `allow_admin_from` (operators; `KERUX_OPERATORS` in `.env`) | Gates slash commands only, never chat |
+| Change the Slack control surface itself | `plugin/kerux/` (status card, Allow button, catalog) | An ordinary engine plugin: `hermes plugins validate plugin/kerux` keeps it honest |
 | Change the model, provider or reasoning effort | `kerux model`, per-duty `--model`, `<home>/config.yaml` → `model.*` | Bedrock keeps data in your AWS account; local/OSS models work through any OpenAI-compatible endpoint |
 | Change how it is deployed | `deploy/aws/cloudformation/kerux-ec2.yaml`, `deploy/aws/userdata/bootstrap.sh`, `deploy/local/bootstrap.sh` | Plain CloudFormation and Bash; no custom tooling to learn |
 | Change what `kerux` itself does | `bin/kerux` (Bash), `lib/*.py` (stdlib Python) | ~1,000 lines total; `scripts/lint.sh` is the whole test suite |

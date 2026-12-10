@@ -28,7 +28,7 @@ fi
 step "yamllint"
 if have yamllint; then
   yamllint -d '{extends: default, rules: {line-length: {max: 160}, document-start: disable, truthy: disable, comments-indentation: disable}}' \
-    profile/config.yaml connectors/*/connector.yaml .github/workflows/*.yml && echo ok || status=1
+    profile/config.yaml connectors/*/connector.yaml automations/blueprints/*.yaml plugin/kerux/plugin.yaml .github/workflows/*.yml && echo ok || status=1
 else
   echo "yamllint not installed — skipped (optional)"
 fi
@@ -62,6 +62,10 @@ step "data-dir filesystem check tests (stdlib)"
 step "branding tests (locale overlay + Slack manifest)"
 "$MPY" tests/test_branding.py && echo ok || status=1
 "$MPY" -m py_compile lib/brand_locale.py lib/brand_manifest.py || status=1
+
+step "Slack control-surface plugin tests (fake Slack API + pairing store)"
+"$MPY" tests/test_plugin.py && echo ok || status=1
+for f in plugin/kerux/*.py; do "$MPY" -m py_compile "$f" || status=1; done
 
 step "secret pattern scan"
 # Token shapes we must never commit (Slack bot/app/user tokens, AWS access keys, GitHub PATs, private keys).

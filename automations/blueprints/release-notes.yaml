@@ -1,0 +1,10 @@
+name: release-notes
+kind: duty
+title: Weekly release notes draft
+summary: Every Friday afternoon, a draft of the week's release notes from merged pull requests, ready to edit.
+schedule: "0 16 * * 5"
+needs: [github]
+prompt: |
+  Draft release notes for pull requests merged this week in the team's repositories. Group into Features, Fixes,
+  and Internal; one line per PR in plain language for users, with the PR link. Mark anything that looks like a
+  breaking change. Finish with a one-line "needs a human decision" list if you are unsure about anything.

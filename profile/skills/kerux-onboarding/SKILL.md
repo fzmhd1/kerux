@@ -12,7 +12,7 @@ Slack offers them.
 
 ## First contact (welcome DM answered, or "help me set up")
 
-1. Run `kerux doctor` (you may run host commands that only read state: `kerux doctor`, `kerux status`,
+1. Call the `kerux_status` tool first (one read-only card). Then `kerux doctor` (you may run host commands that only read state: `kerux doctor`, `kerux status`,
    `kerux test <name>`, `kerux signal monitors`, `kerux duty list`). Summarise in ≤ 6 lines: Slack ✓,
    model ✓/✗, connectors wired, automations, gateway service.
 2. Ask which systems the team wants connected (offer the catalog: GitHub, Jira/Confluence, AWS, PostgreSQL,
