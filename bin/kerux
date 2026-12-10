@@ -1,0 +1,1113 @@
+#!/usr/bin/env bash
+# kerux — operator CLI for a Kerux Slack deployment (engine: Hermes Agent, pinned in kerux.lock).
+#
+# Subcommands:
+#   init [--manual] [--data-dir <path>]  guided first-time setup: manifest → app created+installed for you (2 clicks) → profile → model → service
+#   slack-bootstrap [--out f] create/install the Slack app and mint both tokens (run on a laptop for a remote host with --out)
+#   data-dir set <path> [--force] | status | migrate [--from <old-home>] | unset | show   keep all state on a chosen disk (SSD)
+#   shellenv             print the export line that points engine commands at the configured data dir
+#   manifest             regenerate the Slack app manifest (after Hermes updates add slash commands)
+#   apply-profile        apply/refresh the hardened Kerux profile onto ~/.hermes
+#   connect <name>       wire a catalog connector (secrets → .env, mcp_servers → config.yaml)  [--allow-writes]
+#   disconnect <name>    remove a connector's mcp_servers entry (secrets are left in .env)
+#   doctor               health + security checks (exit 1 on any failure)
+#   status | start | stop | restart | run | logs [-f]   the bot's gateway (service or foreground)
+#   service install [--system --run-as-user <u>] [--force] | uninstall | status   background service
+#   model                choose / change the model provider
+#   restore <zip>        restore a backup into the data dir (hermes import)
+#   test <connector>     live test of one connector
+#   engine <args…>       escape hatch: the underlying engine CLI, pointed at Kerux's data dir
+#   backup [dest]        verified backup archive; dest = s3://bucket/prefix or a local directory (other disk / NAS); pruned
+#   backup install --to <dest> [--at HH:MM] [--system]   daily backup timer (systemd or launchd)
+#   watchdog install [--interval s] [--system] [--no-slack] | uninstall | status | check
+#                        keeps the gateway alive, stops it when the data disk disappears, notifies on state changes
+#   upgrade              backup, then upgrade the engine to the pinned release
+#   secrets sync --prefix kerux/<stack> [--region r]   render ~/.hermes/.env from AWS Secrets Manager (EC2)
+#   heartbeat --stack <name> [--region r]              publish Kerux/GatewayHeartbeat=1 when the gateway is active
+#   duty add <name> --every <schedule> --channel <C…|U…> [opts] "<prompt>"   recurring duty (scheduled prompt → Slack)
+#   duty list|run|pause|resume|remove <name>
+#   signal add <name> --every <schedule> --channel <id> --monitor <script> [--args "…"] | --monitor-url <url> "<prompt>"
+#   signal list|run|pause|resume|remove <name>         signal task: the agent runs only when the monitor's output changes
+#   version
+set -euo pipefail
+
+# ---------- locate ourselves (portable readlink -f) ----------
+resolve() {
+  local p="$1" dir
+  while [[ -L "$p" ]]; do
+    dir="$(cd "$(dirname "$p")" && pwd)"
+    p="$(readlink "$p")"
+    [[ "$p" != /* ]] && p="$dir/$p"
+  done
+  printf '%s\n' "$(cd "$(dirname "$p")" && pwd)/$(basename "$p")"
+}
+SELF="$(resolve "${BASH_SOURCE[0]}")"
+KERUX_HOME="${KERUX_HOME:-$(cd "$(dirname "$SELF")/.." && pwd)}"
+KERUX_STATE_DIR="${KERUX_STATE_DIR:-$HOME/.kerux}"      # kerux's own small state: data-dir pointer, watchdog, backups
+DATADIR_FILE="$KERUX_STATE_DIR/data-dir"
+DATADIR_STATE="$KERUX_STATE_DIR/data-dir.json"
+# A configured data dir (kerux init --data-dir / kerux data-dir set) is HERMES_HOME unless the caller set one.
+if [[ -z "${HERMES_HOME:-}" && -s "$DATADIR_FILE" ]]; then
+  HERMES_HOME="$(head -n1 "$DATADIR_FILE")"
+fi
+HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
+export HERMES_HOME
+ENV_FILE="$HERMES_HOME/.env"
+CONFIG_FILE="$HERMES_HOME/config.yaml"
+GATEWAY_UNIT="hermes-gateway"   # the engine's own systemd unit (launchd label: ai.hermes.gateway); kerux wraps it, never renames it
+# shellcheck source=kerux.lock disable=SC1091
+source "$KERUX_HOME/kerux.lock"
+# Respect the user's PATH order (a Desktop bundle may ship a newer hermes than ~/.local/bin); only append.
+case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$PATH:$HOME/.local/bin" ;; esac
+
+log()  { printf '\033[1;34m[kerux]\033[0m %s\n' "$*"; }
+ok()   { printf '  \033[1;32m✓\033[0m %s\n' "$*"; }
+bad()  { printf '  \033[1;31m✗\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[kerux] warning:\033[0m %s\n' "$*" >&2; }
+die()  { printf '\033[1;31m[kerux] error:\033[0m %s\n' "$*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing prerequisite: $1"; }
+
+# Python used for YAML helpers: prefer the interpreter Hermes ships (it has PyYAML).
+hermes_root() {  # directory that holds Hermes' venv/ (bundle: agent-payload; source: install dir)
+  local launcher
+  launcher="$(command -v hermes 2>/dev/null || true)"
+  [[ -n "$launcher" ]] || return 1
+  launcher="$(resolve "$launcher")"
+  (cd "$(dirname "$launcher")/.." && pwd)
+}
+
+hermes_python() {
+  local c root
+  root="$(hermes_root 2>/dev/null || true)"
+  for c in \
+    "${root:+$root/venv/bin/python}" \
+    "${root:+$root/hermes-agent/venv/bin/python}" \
+    "$HERMES_HOME/hermes-agent/venv/bin/python" \
+    "$HERMES_HOME/hermes-agent/.venv/bin/python" \
+    "$HOME/.hermes/hermes-agent/venv/bin/python" \
+    python3; do
+    [[ -n "$c" ]] || continue
+    if command -v "$c" >/dev/null 2>&1 && "$c" -c 'import yaml' >/dev/null 2>&1; then
+      printf '%s\n' "$c"; return
+    fi
+  done
+  die "no Python with PyYAML found (looked next to the hermes launcher and under $HERMES_HOME/hermes-agent)"
+}
+
+# Hermes' stock SOUL.md, used to tell an untouched default apart from an operator-customised persona.
+hermes_default_soul() {
+  local root c
+  root="$(hermes_root 2>/dev/null || true)"
+  for c in "${root:+$root/hermes-agent/SOUL.md}" "$HERMES_HOME/hermes-agent/SOUL.md" "$HOME/.hermes/hermes-agent/SOUL.md"; do
+    [[ -n "$c" && -f "$c" ]] && { printf '%s\n' "$c"; return; }
+  done
+  return 1
+}
+
+merge_config() {  # merge_config <yaml-or-json-file>
+  "$(hermes_python)" "$KERUX_HOME/lib/merge_config.py" "$CONFIG_FILE" "$1"
+}
+
+ensure_env_file() {
+  mkdir -p "$HERMES_HOME"
+  [[ -f "$ENV_FILE" ]] || : > "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+}
+
+# set_env KEY VALUE — replace or append KEY in .env without echoing the value.
+set_env() {
+  ensure_env_file
+  local key="$1" value="$2" tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/kerux-env.XXXXXX")"
+  grep -v -E "^${key}=" "$ENV_FILE" > "$tmp" || true
+  printf '%s=%s\n' "$key" "$value" >> "$tmp"
+  install -m 600 "$tmp" "$ENV_FILE"
+  rm -f "$tmp"
+}
+
+get_env() { grep -E "^$1=" "$ENV_FILE" 2>/dev/null | tail -n 1 | cut -d= -f2- || true; }
+
+# config_is <dotted.key> <expected>  — true when the effective config.yaml value equals <expected> (YAML scalars compared as text)
+config_is() {
+  [[ -f "$CONFIG_FILE" ]] || return 1
+  "$(hermes_python)" - "$CONFIG_FILE" "$1" "$2" <<'PY'
+import sys, yaml
+cfg = yaml.safe_load(open(sys.argv[1])) or {}
+node = cfg
+for part in sys.argv[2].split("."):
+    node = node.get(part) if isinstance(node, dict) else None
+sys.exit(0 if str(node).lower() == sys.argv[3].lower() else 1)
+PY
+}
+
+# ---------- subcommands ----------
+cmd_version() {
+  echo "kerux $KERUX_VERSION (engine: Hermes Agent $HERMES_VERSION)"
+  [[ -f "$HERMES_HOME/kerux-installed.lock" ]] && cat "$HERMES_HOME/kerux-installed.lock"
+}
+
+cmd_manifest() {
+  need hermes
+  local name="${KERUX_BOT_NAME:-Kerux}"
+  # The engine prints its own "paste this into Slack" walkthrough on stderr; kerux init does that step itself.
+  hermes slack manifest --agent-view --write \
+    --name "$name" \
+    --description "${KERUX_BOT_DESCRIPTION:-$name — the self-hosted AI teammate for your team}" >/dev/null 2>&1 \
+    || die "the engine could not generate the Slack manifest (run: kerux engine slack manifest --agent-view --write)"
+  # Everything a Slack admin or user reads in the app (command descriptions, agent blurb) names the bot, not the engine.
+  "$(any_python)" "$KERUX_HOME/lib/brand_manifest.py" "$HERMES_HOME/slack-manifest.json" --name "$name" >/dev/null \
+    || warn "manifest still mentions the engine somewhere — open $HERMES_HOME/slack-manifest.json"
+  log "Manifest written to $HERMES_HOME/slack-manifest.json"
+}
+
+cmd_slack_bootstrap() {  # create + install the Slack app and mint both tokens; two human actions (config token, Allow)
+  need hermes
+  [[ -f "$HERMES_HOME/slack-manifest.json" ]] || cmd_manifest
+  ensure_env_file
+  "$(hermes_python)" "$KERUX_HOME/lib/slack_bootstrap.py" --manifest "$HERMES_HOME/slack-manifest.json" --env "$ENV_FILE" "$@"
+}
+
+cmd_init() {
+  need hermes
+  local manual=0 data_dir="" force=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --manual)   manual=1; shift ;;
+      --data-dir) data_dir="${2:?}"; shift 2 ;;
+      --force)    force=(--force); shift ;;
+      *) die "usage: kerux init [--manual] [--data-dir <path> [--force]]" ;;
+    esac
+  done
+  if [[ -n "$data_dir" ]]; then
+    log "Step 0/5 — data directory on $data_dir"
+    cmd_data_dir set "$data_dir" ${force[@]+"${force[@]}"}
+    HERMES_HOME="$(head -n1 "$DATADIR_FILE")"; export HERMES_HOME
+    ENV_FILE="$HERMES_HOME/.env"; CONFIG_FILE="$HERMES_HOME/config.yaml"
+  fi
+  log "Step 1/5 — Slack app manifest"
+  cmd_manifest
+  if [[ "$manual" -eq 0 && -z "$(get_env SLACK_BOT_TOKEN)" ]]; then
+    log "Step 2/5 — creating and installing the Slack app for you"
+    cat <<'EOF'
+
+  You will do exactly two things:
+    1. Paste an App Configuration token. Get it at https://api.slack.com/apps → scroll to
+       "Your App Configuration Tokens" → Generate → copy the Access Token (xoxe.xoxp-…). It expires in 12 h
+       and is never stored.
+    2. Click "Allow" when your browser opens. That installs the app and makes you its first allowed user.
+
+  Kerux then creates the app from the manifest, mints the Socket Mode token, runs a self-check and sends you
+  a welcome DM. (No browser on this machine? Run `kerux slack-bootstrap --out tokens.json` on your laptop
+  and copy the file to the host as its .env — or re-run `kerux init --manual`.)
+
+EOF
+    cmd_slack_bootstrap || die "Slack bootstrap failed — fix the message above and re-run, or use 'kerux init --manual'"
+  elif [[ -n "$(get_env SLACK_BOT_TOKEN)" ]]; then
+    log "Step 2/5 — Slack tokens already present in $ENV_FILE (delete SLACK_BOT_TOKEN to re-bootstrap)"
+  else
+    cat <<'EOF'
+
+  Manual path — in a browser:
+    1. https://api.slack.com/apps → Create New App → "From an app manifest" → pick your workspace
+       → paste the JSON from $(kerux data-dir show)/slack-manifest.json → Create.
+    2. Basic Information → App-Level Tokens → generate a token with scope connections:write → copy the xapp- token.
+    3. Install App → Install to Workspace → Allow → copy the xoxb- Bot User OAuth Token.
+    4. Your Slack member ID: click your name → View full profile → ⋮ → Copy member ID (starts with U).
+
+EOF
+    log "Step 2/5 — Slack tokens and allow-list (choose Slack in the setup that follows)"
+    hermes gateway setup
+  fi
+  if [[ -z "$(get_env SLACK_ALLOWED_USERS)" && "$(get_env SLACK_ALLOW_ALL_USERS)" != "true" ]]; then
+    die "SLACK_ALLOWED_USERS is empty. Kerux refuses to start a bot without an allow-list. Add SLACK_ALLOWED_USERS=U… to $ENV_FILE."
+  fi
+  log "Step 3/5 — applying the hardened Kerux profile"
+  cmd_apply_profile
+  log "Step 4/5 — model provider"
+  if ! grep -qE '^\s*provider:' "$CONFIG_FILE" 2>/dev/null; then
+    hermes model
+  else
+    ok "model provider already configured (kerux model to change)"
+  fi
+  log "Step 5/5 — run the gateway"
+  if [[ "$(uname -s)" == "Linux" ]] && command -v systemctl >/dev/null 2>&1; then
+    cat <<EOF
+  Laptop / personal VM:   kerux service install                    (user service, starts at login)
+  Server / home box:      sudo "\$(command -v kerux)" service install --system --run-as-user $(id -un)
+                          (or deploy/local/bootstrap.sh for a dedicated box)
+  Foreground test:        kerux run
+EOF
+  else
+    echo "  Run:  kerux service install     (or 'kerux run' in the foreground)"
+  fi
+  [[ -n "$data_dir" || -s "$DATADIR_FILE" ]] && log "Data dir in use — add  eval \"\$(kerux shellenv)\"  to your shell profile and run  kerux watchdog install  so the gateway is stopped if the disk disappears."
+  log "Then invite the bot:  /invite @<your app name>  and @mention it in a channel."
+}
+
+# Chat-facing text ("<bot> is working", status/help headers, approval prompt…) comes from Hermes' i18n catalog.
+# Hermes merges $HERMES_HOME/locales/<lang>.yaml over it, so we generate that overlay from the *installed*
+# release (no fork, never stale) for English plus the configured display language.
+install_brand_locale() {
+  local root c langs=(en) lang
+  root="$(hermes_root 2>/dev/null || true)"
+  for c in "${root:+$root/hermes-agent}" "$root" "$HERMES_HOME/hermes-agent" "$HOME/.hermes/hermes-agent"; do
+    [[ -n "$c" && -d "$c/locales" ]] && { root="$c"; break; }
+  done
+  if [[ -z "$root" || ! -d "$root/locales" ]]; then warn "Hermes locales/ not found — chat text keeps the engine's name"; return 0; fi
+  lang="$("$(hermes_python)" -c 'import sys,yaml; c=yaml.safe_load(open(sys.argv[1])) or {}; print(((c.get("display") or {}).get("language") or ""))' "$CONFIG_FILE" 2>/dev/null || true)"
+  [[ -n "$lang" && "$lang" != "en" ]] && langs+=("$lang")
+  local lang_flags=(); for lang in "${langs[@]}"; do lang_flags+=(--lang "$lang"); done
+  if "$(hermes_python)" "$KERUX_HOME/lib/brand_locale.py" --hermes-root "$root" --out "$HERMES_HOME/locales" \
+      --name "${KERUX_BOT_NAME:-Kerux}" --overrides "$KERUX_HOME/profile/locales" "${lang_flags[@]}" >/dev/null; then
+    ok "chat text branded ${KERUX_BOT_NAME:-Kerux} via $HERMES_HOME/locales/ (${langs[*]})"
+  else
+    warn "could not generate the locale overlay (lib/brand_locale.py)"
+  fi
+}
+
+cmd_apply_profile() {
+  local profile="$KERUX_HOME/profile" default_soul
+  mkdir -p "$HERMES_HOME/skills/kerux"
+  default_soul="$(hermes_default_soul || true)"
+  # .kerux-soul-shipped remembers the persona we last installed, so an *unedited* SOUL.md follows profile updates
+  # while any operator edit is left alone.
+  local shipped="$HERMES_HOME/.kerux-soul-shipped"
+  if [[ ! -f "$HERMES_HOME/SOUL.md" ]]; then
+    cp "$profile/SOUL.md" "$HERMES_HOME/SOUL.md"; cp "$profile/SOUL.md" "$shipped"; ok "SOUL.md installed"
+  elif cmp -s "$profile/SOUL.md" "$HERMES_HOME/SOUL.md"; then
+    cp "$profile/SOUL.md" "$shipped"; ok "SOUL.md is the current Kerux persona"
+  elif [[ -f "$shipped" ]] && cmp -s "$shipped" "$HERMES_HOME/SOUL.md"; then
+    cp "$profile/SOUL.md" "$HERMES_HOME/SOUL.md"; cp "$profile/SOUL.md" "$shipped"; ok "SOUL.md updated to the current Kerux persona (it had no local edits)"
+  elif grep -q '^# Kerux' "$HERMES_HOME/SOUL.md"; then
+    ok "SOUL.md is a customised Kerux persona — not overwritten (compare with profile/SOUL.md)"
+  elif [[ -n "$default_soul" ]] && cmp -s "$default_soul" "$HERMES_HOME/SOUL.md"; then
+    # Hermes seeds its stock persona on first run; an unmodified copy is safe to replace.
+    cp "$HERMES_HOME/SOUL.md" "$HERMES_HOME/SOUL.md.upstream-default"
+    cp "$profile/SOUL.md" "$HERMES_HOME/SOUL.md"; cp "$profile/SOUL.md" "$shipped"; ok "SOUL.md: upstream default persona replaced (backup SOUL.md.upstream-default)"
+  else
+    ok "SOUL.md is customised — not overwritten"
+  fi
+  [[ -f "$CONFIG_FILE" ]] || : > "$CONFIG_FILE"
+  merge_config "$profile/config.yaml"
+  ok "hardened defaults merged into $CONFIG_FILE"
+  install_brand_locale
+  cp -R "$profile/skills/." "$HERMES_HOME/skills/kerux/"
+  ok "skills installed under $HERMES_HOME/skills/kerux/"
+  install_monitors
+  ok "signal monitors installed under $MONITORS_DIR/"
+  ensure_env_file
+}
+
+cmd_connect() {
+  local name="${1:-}" allow_writes="false"
+  [[ -n "$name" ]] || die "usage: kerux connect <name> [--allow-writes]"
+  [[ "${2:-}" == "--allow-writes" ]] && allow_writes="true"
+  local dir="$KERUX_HOME/connectors/$name"
+  [[ -f "$dir/connector.yaml" ]] || die "unknown connector '$name' (see connectors/)"
+  need hermes
+  local py; py="$(hermes_python)"
+  # 1. secrets → .env (prompt silently; never echo)
+  local secrets key prompt
+  secrets="$("$py" "$KERUX_HOME/lib/render_connector.py" "$dir/connector.yaml" --list-secrets)"
+  while IFS=$'\t' read -r key prompt; do
+    [[ -n "$key" ]] || continue
+    if [[ -n "$(get_env "$key")" ]]; then ok "$key already set in .env"; continue; fi
+    local value
+    read -r -s -p "  $prompt [$key]: " value; echo
+    [[ -n "$value" ]] || die "no value given for $key"
+    set_env "$key" "$value"
+  done <<< "$secrets"
+  # 2. mcp_servers entry → config.yaml
+  local tmp; tmp="$(mktemp "${TMPDIR:-/tmp}/kerux-mcp.XXXXXX.json")"
+  "$py" "$KERUX_HOME/lib/render_connector.py" "$dir/connector.yaml" --allow-writes="$allow_writes" > "$tmp"
+  merge_config "$tmp"; rm -f "$tmp"
+  ok "mcp_servers.$name written (writes allowed: $allow_writes)"
+  # 3. optional skill
+  if [[ -f "$dir/SKILL.md" ]]; then
+    mkdir -p "$HERMES_HOME/skills/kerux/$name-connector"
+    cp "$dir/SKILL.md" "$HERMES_HOME/skills/kerux/$name-connector/SKILL.md"
+    ok "connector skill installed"
+  fi
+  # 4. health check
+  log "Testing connector: kerux test $name"
+  hermes mcp test "$name" || warn "connector test failed — fix credentials/config and re-run 'kerux test $name'"
+  log "Restart the gateway to load it: kerux restart"
+}
+
+cmd_disconnect() {
+  local name="${1:-}"; [[ -n "$name" ]] || die "usage: kerux disconnect <name>"
+  "$(hermes_python)" "$KERUX_HOME/lib/merge_config.py" "$CONFIG_FILE" --delete "mcp_servers.$name"
+  ok "mcp_servers.$name removed (secrets left in .env; delete them manually if no longer needed)"
+}
+
+cmd_doctor() {
+  local failures=0
+  check() { if "$@" >/dev/null 2>&1; then ok "${CHECK_DESC}"; else bad "${CHECK_DESC}"; failures=$((failures+1)); fi; }
+  need hermes
+  log "Engine (Hermes Agent $HERMES_VERSION)"
+  if hermes doctor >/dev/null 2>&1; then ok "engine self-check clean"; else warn "engine self-check reports issues (kerux engine doctor; optional tool keys are often the cause)"; fi
+  local launchers count
+  launchers="$(IFS=:; for d in $PATH; do if [[ -n "$d" && -x "$d/hermes" ]]; then printf '%s\n' "$d/hermes"; fi; done | sort -u)"
+  count="$(printf '%s\n' "$launchers" | grep -c . || true)"
+  if [[ "$count" -gt 1 ]]; then
+    warn "$count hermes launchers on PATH — kerux uses $(command -v hermes); others: $(grep -v -F "$(command -v hermes)" <<< "$launchers" | tr '\n' ' ')"
+  fi
+  if [[ -f "$HERMES_HOME/kerux-installed.lock" ]]; then
+    # shellcheck disable=SC1090,SC1091
+    source "$HERMES_HOME/kerux-installed.lock"
+    if [[ "${HERMES_INSTALLED:-}" == *"${HERMES_VERSION#v}"* ]]; then ok "engine version matches pin $HERMES_VERSION"; else warn "installed engine '${HERMES_INSTALLED:-unknown}' differs from pin $HERMES_VERSION"; fi
+  fi
+  log "Secrets"
+  CHECK_DESC=".env exists";                check test -f "$ENV_FILE"
+  CHECK_DESC=".env mode is 0600";          check test "$(stat -c %a "$ENV_FILE" 2>/dev/null || stat -f %Lp "$ENV_FILE")" = "600"
+  CHECK_DESC="SLACK_BOT_TOKEN set";        check test -n "$(get_env SLACK_BOT_TOKEN)"
+  CHECK_DESC="SLACK_APP_TOKEN set";        check test -n "$(get_env SLACK_APP_TOKEN)"
+  log "Access policy"
+  CHECK_DESC="SLACK_ALLOWED_USERS set";    check test -n "$(get_env SLACK_ALLOWED_USERS)"
+  CHECK_DESC="SLACK_ALLOW_ALL_USERS is not true"; check test "$(get_env SLACK_ALLOW_ALL_USERS)" != "true"
+  log "Privacy (see PRIVACY.md)"
+  CHECK_DESC="telemetry.shared_metrics.enabled is false";  check config_is telemetry.shared_metrics.enabled false
+  CHECK_DESC="telemetry.shared_metrics.send is false";     check config_is telemetry.shared_metrics.send false
+  CHECK_DESC="computer_use.cua_telemetry is false";        check config_is computer_use.cua_telemetry false
+  CHECK_DESC="updates.check is false (no passive version phone-home)"; check config_is updates.check false
+  if [[ -d "$HOME/.aws/sso/cache" || -d "$HOME/.aws/login/cache" ]]; then
+    warn "interactive AWS login caches exist for this user (~/.aws/sso or ~/.aws/login) — fine on a laptop; a server's service user must not have them"
+  fi
+  log "Service"
+  if command -v systemctl >/dev/null 2>&1; then
+    CHECK_DESC="gateway service active (system or user unit)"
+    check bash -c "systemctl is-active --quiet $GATEWAY_UNIT || systemctl --user is-active --quiet $GATEWAY_UNIT"
+  else
+    # `hermes gateway status` exits 0 either way; its text says "Gateway is not running" when down.
+    CHECK_DESC="gateway running (kerux status)"
+    check bash -c '! hermes gateway status 2>&1 | grep -qi "not running"'
+  fi
+  if [[ -f "$DATADIR_STATE" ]]; then
+    log "Data dir ($(head -n1 "$DATADIR_FILE"))"
+    CHECK_DESC="data disk mounted and identical to the recorded volume"; check datadir_py verify --state "$DATADIR_STATE"
+    CHECK_DESC="filesystem fit (permissions, locks, exec, space)";        check datadir_py inspect "$(head -n1 "$DATADIR_FILE")"
+    if [[ -f "$WD_STATE" ]]; then ok "watchdog: $(wd_field status) (last check $(wd_field checked_at))"; else warn "watchdog not installed (kerux watchdog install) — nothing stops the gateway if the disk disappears"; fi
+  fi
+  log "Connectors"
+  local servers
+  servers="$("$(hermes_python)" "$KERUX_HOME/lib/merge_config.py" "$CONFIG_FILE" --list mcp_servers 2>/dev/null || true)"
+  if [[ -z "$servers" ]]; then ok "none configured"; else
+    local s; for s in $servers; do CHECK_DESC="connector '$s' answers (kerux test $s)"; check hermes mcp test "$s"; done
+  fi
+  if [[ "$failures" -gt 0 ]]; then die "$failures check(s) failed"; fi
+  log "all checks passed"
+}
+
+cmd_status() {
+  if system_unit_present; then systemctl status --no-pager -n 0 "$GATEWAY_UNIT" || true; else need hermes; hermes gateway status; fi
+}
+
+# ---------- gateway lifecycle: kerux verbs over the engine's service manager ----------
+# The background unit itself is the engine's (`hermes-gateway` on systemd, `ai.hermes.gateway` on launchd): the
+# engine's own /restart command and upgrade flow manage it by that name, so Kerux wraps it rather than owning a
+# second unit. Operators only ever type kerux.
+system_unit_present() { command -v systemctl >/dev/null 2>&1 && systemctl cat "$GATEWAY_UNIT.service" >/dev/null 2>&1; }
+as_root() { if [[ "$(id -u)" -eq 0 ]]; then "$@"; else sudo "$@"; fi; }
+gateway_ctl() {  # start|stop|restart — a server's system unit via systemctl (root/sudo), anything else via the engine
+  if system_unit_present; then as_root systemctl "$1" "$GATEWAY_UNIT"; else need hermes; hermes gateway "$1"; fi
+}
+cmd_start()   { gateway_ctl start; }
+cmd_stop()    { gateway_ctl stop; }
+cmd_restart() { gateway_ctl restart; }
+cmd_run()     { need hermes; hermes gateway run "$@"; }
+cmd_logs() {  # kerux logs [-f] [-n N] [agent|errors|gateway|update|list]
+  if system_unit_present; then
+    local -a jargs=(); case "${1:-}" in ""|-*) ;; *) shift ;; esac   # log names are the engine's; the journal has it all
+    for a in "$@"; do jargs+=("$a"); done
+    if [[ "$(id -u)" -ne 0 ]] && ! journalctl -u "$GATEWAY_UNIT" -n 0 >/dev/null 2>&1; then
+      sudo journalctl -u "$GATEWAY_UNIT" --no-pager -n "${KERUX_LOG_LINES:-100}" ${jargs[@]+"${jargs[@]}"}
+    else
+      journalctl -u "$GATEWAY_UNIT" --no-pager -n "${KERUX_LOG_LINES:-100}" ${jargs[@]+"${jargs[@]}"}
+    fi
+    return
+  fi
+  need hermes
+  case "${1:-}" in ""|-*) hermes logs gateway "$@" ;; *) hermes logs "$@" ;; esac
+}
+cmd_service() {
+  need hermes
+  case "${1:-}" in
+    install)   shift; hermes gateway install "$@" ;;
+    uninstall) shift; hermes gateway uninstall "$@" ;;
+    status)    hermes gateway service-status ;;
+    *) die "usage: kerux service install [--system --run-as-user <user>] [--force] | uninstall | status" ;;
+  esac
+}
+cmd_model()   { need hermes; hermes model "$@"; }
+cmd_restore() { need hermes; [[ -n "${1:-}" ]] || die "usage: kerux restore <backup.zip> [--force]"; hermes import "$@"; }
+cmd_test()    { need hermes; [[ -n "${1:-}" ]] || die "usage: kerux test <connector>"; hermes mcp test "$1"; }
+cmd_engine()  { need hermes; hermes "$@"; }   # the engine CLI, with HERMES_HOME already pointed at Kerux's data dir
+
+state_dir() { mkdir -p "$KERUX_STATE_DIR" && chmod 700 "$KERUX_STATE_DIR"; }
+dev_of() { stat -f %d "$1" 2>/dev/null || stat -c %d "$1"; }   # st_dev portable (macOS/Linux)
+
+prune_backups() {  # prune_backups <dir> <keep>  — file names carry UTC timestamps, so lexical order is chronological
+  local dir="$1" keep="$2"
+  local -a files=()
+  shopt -s nullglob; files=("$dir"/kerux-*.zip); shopt -u nullglob
+  if (( ${#files[@]} > keep )); then
+    printf '%s\n' "${files[@]}" | sort -r | tail -n +"$((keep + 1))" | while IFS= read -r f; do rm -f "$f"; done
+  fi
+}
+
+cmd_backup() {
+  case "${1:-}" in
+    install) shift; backup_install "$@"; return ;;
+    list)    shift; ls -lh "$HERMES_HOME"/backups/kerux-*.zip 2>/dev/null || echo "no local backups yet"; return ;;
+  esac
+  need hermes
+  local dest="${1:-}" keep="${KERUX_BACKUP_KEEP:-7}" out
+  mkdir -p "$HERMES_HOME/backups"
+  out="$HERMES_HOME/backups/kerux-$(hostname -s)-$(date -u +%Y%m%dT%H%M%SZ).zip"
+  hermes backup -o "$out"
+  chmod 600 "$out"
+  "$(hermes_python)" -m zipfile -t "$out" >/dev/null || die "backup archive failed verification: $out"
+  ok "backup written and verified: $out"
+  if [[ -n "$dest" ]]; then
+    case "$dest" in
+      s3://*)
+        need aws
+        aws s3 cp --only-show-errors "$out" "${dest%/}/$(basename "$out")"
+        ok "copied to ${dest%/}/$(basename "$out")" ;;
+      *)
+        dest="${dest%/}"
+        [[ -d "$dest" ]] || die "backup destination $dest is not a directory — mount the disk or create it first (nothing was copied)"
+        if [[ "$(dev_of "$dest")" == "$(dev_of "$HERMES_HOME")" ]]; then
+          warn "$dest is on the same disk as the data dir — a copy there does not survive losing that disk"
+        fi
+        cp "$out" "$dest/" && chmod 600 "$dest/$(basename "$out")"
+        "$(hermes_python)" -m zipfile -t "$dest/$(basename "$out")" >/dev/null || die "copy at $dest failed verification"
+        ok "copied and verified: $dest/$(basename "$out")"
+        prune_backups "$dest" "${KERUX_BACKUP_KEEP_DEST:-14}" ;;
+    esac
+  fi
+  prune_backups "$HERMES_HOME/backups" "$keep"
+  state_dir && date -u +%Y-%m-%dT%H:%M:%SZ > "$KERUX_STATE_DIR/last-backup"
+}
+
+backup_install() {  # backup install --to <dest> [--at HH:MM] [--system]
+  local dest="" at="03:15" scope=user
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --to) dest="${2:?}"; shift 2 ;;
+      --at) at="${2:?}"; shift 2 ;;
+      --system) scope=system; shift ;;
+      *) die "usage: kerux backup install --to <dest> [--at HH:MM] [--system]" ;;
+    esac
+  done
+  [[ -n "$dest" ]] || die "--to <s3://bucket/prefix | /path/to/dir> is required"
+  [[ "$at" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "--at must be HH:MM (24h)"
+  case "$dest" in s3://*) ;; *) [[ -d "$dest" ]] || die "$dest is not a directory";; esac
+  timer_install kerux-backup "Kerux daily backup to $dest" "daily:$at" "$scope" "$SELF" backup "$dest"
+  ok "daily backup at $at → $dest (kerux backup list; kerux watchdog status shows the last run)"
+}
+
+cmd_upgrade() {
+  need hermes
+  log "Backing up before upgrade"
+  cmd_backup
+  log "Upgrading the engine (Hermes Agent, channel $HERMES_CHANNEL)"
+  hermes update
+  cmd_apply_profile
+  log "Restart the gateway: kerux restart"
+}
+
+cmd_secrets() {
+  [[ "${1:-}" == "sync" ]] || die "usage: kerux secrets sync --prefix kerux/<stack> [--region <r>]"
+  shift
+  local prefix="" region_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --prefix) prefix="$2"; shift 2 ;;
+      --region) region_args=(--region "$2"); shift 2 ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  [[ -n "$prefix" ]] || die "--prefix is required"
+  need aws; need jq
+  local sid json key value count=0
+  for sid in "$prefix/slack" "$prefix/provider"; do
+    if ! json="$(aws secretsmanager get-secret-value "${region_args[@]}" --secret-id "$sid" --query SecretString --output text 2>/dev/null)"; then
+      warn "secret $sid not readable — skipping"; continue
+    fi
+    [[ "$json" == "None" || -z "$json" ]] && { warn "secret $sid is empty"; continue; }
+    while IFS=$'\t' read -r key value; do
+      [[ -n "$key" && -n "$value" ]] || continue
+      set_env "$key" "$value"; count=$((count+1))
+    done < <(jq -r 'to_entries[] | select(.value != null and .value != "") | [.key, .value] | @tsv' <<< "$json")
+  done
+  # connector secrets: every secret under <prefix>/connectors/<name> is a flat JSON object of env keys
+  while read -r sid; do
+    [[ -n "$sid" ]] || continue
+    json="$(aws secretsmanager get-secret-value "${region_args[@]}" --secret-id "$sid" --query SecretString --output text 2>/dev/null || true)"
+    [[ -n "$json" && "$json" != "None" ]] || continue
+    while IFS=$'\t' read -r key value; do
+      [[ -n "$key" && -n "$value" ]] || continue
+      set_env "$key" "$value"; count=$((count+1))
+    done < <(jq -r 'to_entries[] | select(.value != null and .value != "") | [.key, .value] | @tsv' <<< "$json")
+  done < <(aws secretsmanager list-secrets "${region_args[@]}" --filters "Key=name,Values=$prefix/connectors/" --query 'SecretList[].Name' --output text 2>/dev/null | tr '\t' '\n')
+  ok "$count value(s) rendered into $ENV_FILE (0600)"
+}
+
+cmd_heartbeat() {
+  local stack="" region_args=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --stack) stack="$2"; shift 2 ;;
+      --region) region_args=(--region "$2"); shift 2 ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  [[ -n "$stack" ]] || die "--stack is required"
+  need aws
+  local value=0
+  if systemctl is-active --quiet "$GATEWAY_UNIT" 2>/dev/null; then value=1; fi
+  aws cloudwatch put-metric-data "${region_args[@]}" --namespace Kerux \
+    --metric-name GatewayHeartbeat --unit Count --value "$value" \
+    --dimensions "Stack=$stack"
+}
+
+usage() { sed -n '2,31p' "$SELF" | sed 's/^# \{0,1\}//'; }
+
+# ---------- data dir (option B: everything on a chosen disk) ----------
+any_python() {  # stdlib-only helpers: Hermes' Python when present, else the system python3 (works before Hermes is installed)
+  local py
+  py="$(hermes_python 2>/dev/null)" || py="$(command -v python3 2>/dev/null)" || die "python3 is required"
+  printf '%s\n' "$py"
+}
+datadir_py() { "$(any_python)" "$KERUX_HOME/lib/datadir.py" "$@"; }
+
+cmd_shellenv() { printf 'export HERMES_HOME=%q\n' "$HERMES_HOME"; }
+
+volume_mounted_guard() {  # a path under /Volumes/X, /media/X, /mnt/X, /run/media/U/X must be on a mounted volume, not the system disk
+  local path="$1" vol
+  case "$path" in
+    /Volumes/*/*|/Volumes/*) vol="/Volumes/$(printf '%s' "${path#/Volumes/}" | cut -d/ -f1)" ;;
+    /media/*/*|/media/*)     vol="/media/$(printf '%s' "${path#/media/}" | cut -d/ -f1)" ;;
+    /mnt/*/*|/mnt/*)         vol="/mnt/$(printf '%s' "${path#/mnt/}" | cut -d/ -f1)" ;;
+    /run/media/*/*/*)        vol="/run/media/$(printf '%s' "${path#/run/media/}" | cut -d/ -f1-2)" ;;
+    *) return 0 ;;
+  esac
+  [[ -d "$vol" ]] || die "$vol does not exist — plug in / mount the disk first (refusing to create it on the system disk)"
+  local mp; mp="$(df -P "$vol" 2>/dev/null | awk 'NR==2 {print $NF}')"
+  [[ "$mp" == "$vol" ]] || die "$vol is a plain directory on $mp, not a mounted volume — mount the disk first"
+}
+
+cmd_data_dir() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    set)
+      local target="${1:-}"; shift || true
+      [[ -n "$target" && "$target" != -* ]] || die "usage: kerux data-dir set <path> [--force]"
+      target="$("$(any_python)" -c 'import os,sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "${target%/}")"
+      volume_mounted_guard "$target"
+      log "checking the filesystem under $target"
+      datadir_py inspect "$target" "$@" || die "this location cannot hold the Kerux data (fix the FAIL lines, or pass --force)"
+      state_dir
+      printf '%s\n' "$target" > "$DATADIR_FILE"
+      datadir_py record "$target" --state "$DATADIR_STATE" >/dev/null
+      chmod 700 "$target"
+      ok "data dir set: $target (volume identity recorded in $DATADIR_STATE)"
+      cat <<EOF
+  Every kerux command now targets it. For engine commands in your own shell add this to your shell profile:
+      eval "\$(kerux shellenv)"
+  Services installed through kerux pin it automatically (HERMES_HOME is baked into the unit / plist).
+EOF
+      if [[ -f "$HOME/.hermes/.env" && ! -f "$target/.env" && "$target" != "$HOME/.hermes" ]]; then
+        log "a data dir with secrets exists at ~/.hermes — 'kerux data-dir migrate' moves it onto the new disk"
+      fi ;;
+    status|check)
+      [[ -f "$DATADIR_STATE" ]] || die "no data dir configured (kerux data-dir set <path>)"
+      datadir_py verify --state "$DATADIR_STATE" || die "data disk is not available"
+      datadir_py inspect "$(head -n1 "$DATADIR_FILE")" ;;
+    show)   if [[ -s "$DATADIR_FILE" ]]; then cat "$DATADIR_FILE"; else echo "$HOME/.hermes (default — no data dir configured)"; fi ;;
+    unset)  rm -f "$DATADIR_FILE" "$DATADIR_STATE"; ok "data dir setting removed (nothing on the disk was touched)" ;;
+    migrate) data_dir_migrate "$@" ;;
+    *) die "usage: kerux data-dir set <path> [--force] | status | show | migrate [--from <old-home>] | unset" ;;
+  esac
+}
+
+data_dir_migrate() {  # move a Hermes home into the configured data dir with Hermes' own backup/import
+  need hermes
+  local from="$HOME/.hermes"
+  [[ "${1:-}" == "--from" ]] && from="${2:?}"
+  [[ -s "$DATADIR_FILE" ]] || die "configure the destination first: kerux data-dir set <path>"
+  local to; to="$(head -n1 "$DATADIR_FILE")"
+  [[ "$from" != "$to" ]] || die "source and destination are the same directory"
+  [[ -f "$from/config.yaml" || -f "$from/.env" ]] || die "$from does not look like a Kerux data dir (no config.yaml or .env)"
+  if [[ -f "$to/.env" ]]; then die "$to already holds a data dir (.env present) — refusing to overwrite; use 'kerux restore' yourself"; fi
+  log "stopping any gateway that uses $from"
+  HERMES_HOME="$from" hermes gateway stop >/dev/null 2>&1 || true
+  local zip; zip="$(mktemp "${TMPDIR:-/tmp}/kerux-migrate.XXXXXX").zip"
+  log "backing up $from"
+  HERMES_HOME="$from" hermes backup -o "$zip" >/dev/null
+  chmod 600 "$zip"
+  log "importing into $to"
+  HERMES_HOME="$to" hermes import --force "$zip"
+  rm -f "$zip"
+  [[ -f "$to/.env" ]] && chmod 600 "$to/.env"
+  ok "migrated. $from was left in place — remove it yourself once the gateway runs from $to (kerux doctor)."
+  log "reinstall the service so it pins the new home:  kerux service install --force   (or the --system form on a server)"
+}
+
+# ---------- timers (systemd user/system, or launchd) ----------
+# timer_install <name> <description> <interval:SECS|daily:HH:MM> <user|system> <command...>
+timer_install() {
+  local name="$1" desc="$2" spec="$3" scope="$4"; shift 4
+  local -a argv=("$@")
+  if command -v systemctl >/dev/null 2>&1; then
+    local dir sc=() user_line=""
+    if [[ "$scope" == system ]]; then
+      [[ "$(id -u)" -eq 0 ]] || die "--system needs root (sudo kerux …)"
+      dir=/etc/systemd/system; user_line="User=${KERUX_RUN_AS_USER:-${SUDO_USER:-$(id -un)}}"
+    else
+      dir="$HOME/.config/systemd/user"; sc=(--user)
+    fi
+    mkdir -p "$dir"
+    local timer_body
+    case "$spec" in
+      interval:*) timer_body="OnBootSec=2min
+OnUnitActiveSec=${spec#interval:}s
+AccuracySec=15s" ;;
+      daily:*)    timer_body="OnCalendar=*-*-* ${spec#daily:}:00
+RandomizedDelaySec=10min
+Persistent=true" ;;
+      *) die "bad timer spec $spec" ;;
+    esac
+    {
+      printf '[Unit]\nDescription=%s\n\n[Service]\nType=oneshot\n%s\nEnvironment="HERMES_HOME=%s"\nEnvironment="PATH=%s"\nExecStart=' "$desc" "$user_line" "$HERMES_HOME" "$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
+      printf '%q ' "${argv[@]}"; printf '\n'
+    } > "$dir/$name.service"
+    printf '[Unit]\nDescription=%s (timer)\n\n[Timer]\n%s\n\n[Install]\nWantedBy=timers.target\n' "$desc" "$timer_body" > "$dir/$name.timer"
+    systemctl "${sc[@]}" daemon-reload
+    systemctl "${sc[@]}" enable --now "$name.timer"
+    [[ "$scope" == user ]] && command -v loginctl >/dev/null 2>&1 && loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true
+    ok "systemd timer $name installed ($scope scope): systemctl ${sc[*]} list-timers $name"
+  elif [[ "$(uname -s)" == Darwin ]]; then
+    local plist="$HOME/Library/LaunchAgents/com.kerux.$name.plist" sched
+    mkdir -p "$HOME/Library/LaunchAgents" "$KERUX_STATE_DIR"
+    case "$spec" in
+      interval:*) sched="<key>StartInterval</key><integer>${spec#interval:}</integer>" ;;
+      daily:*)    local hh="${spec#daily:}"; hh="${hh%%:*}"; local mm="${spec##*:}"
+                  sched="<key>StartCalendarInterval</key><dict><key>Hour</key><integer>$((10#$hh))</integer><key>Minute</key><integer>$((10#$mm))</integer></dict>" ;;
+      *) die "bad timer spec $spec" ;;
+    esac
+    local args=""; local a; for a in "${argv[@]}"; do args+="<string>$(printf '%s' "$a" | sed 's/&/\&amp;/g;s/</\&lt;/g')</string>"; done
+    cat > "$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.kerux.$name</string>
+  <key>ProgramArguments</key><array>$args</array>
+  $sched
+  <key>RunAtLoad</key><true/>
+  <key>EnvironmentVariables</key><dict>
+    <key>HERMES_HOME</key><string>$HERMES_HOME</string>
+    <key>PATH</key><string>$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>StandardOutPath</key><string>$KERUX_STATE_DIR/$name.out.log</string>
+  <key>StandardErrorPath</key><string>$KERUX_STATE_DIR/$name.err.log</string>
+</dict></plist>
+EOF
+    launchctl bootout "gui/$(id -u)/com.kerux.$name" >/dev/null 2>&1 || true
+    launchctl bootstrap "gui/$(id -u)" "$plist"
+    ok "launchd agent com.kerux.$name installed: launchctl print gui/$(id -u)/com.kerux.$name"
+  else
+    die "no systemd or launchd here — run '${argv[*]}' from your own scheduler"
+  fi
+}
+
+timer_uninstall() {
+  local name="$1"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now "$name.timer" >/dev/null 2>&1 || true
+    rm -f "$HOME/.config/systemd/user/$name".{service,timer}
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+    if [[ "$(id -u)" -eq 0 ]]; then
+      systemctl disable --now "$name.timer" >/dev/null 2>&1 || true
+      rm -f "/etc/systemd/system/$name".{service,timer}; systemctl daemon-reload
+    fi
+  elif [[ "$(uname -s)" == Darwin ]]; then
+    launchctl bootout "gui/$(id -u)/com.kerux.$name" >/dev/null 2>&1 || true
+    rm -f "$HOME/Library/LaunchAgents/com.kerux.$name.plist"
+  fi
+  ok "$name removed"
+}
+
+timer_status() {
+  local name="$1"
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user list-timers "$name.timer" --no-pager 2>/dev/null | head -3
+    [[ "$(id -u)" -eq 0 ]] && systemctl list-timers "$name.timer" --no-pager 2>/dev/null | head -3
+  elif [[ "$(uname -s)" == Darwin ]]; then
+    launchctl print "gui/$(id -u)/com.kerux.$name" 2>/dev/null | grep -E 'state|last exit|run interval|program' | head -5 || echo "$name: not installed"
+  fi
+  return 0
+}
+
+# ---------- gateway control that never touches HERMES_HOME (safe while the data disk is unplugged) ----------
+gateway_running() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user is-active --quiet "$GATEWAY_UNIT" 2>/dev/null || systemctl is-active --quiet "$GATEWAY_UNIT" 2>/dev/null
+  elif [[ "$(uname -s)" == Darwin ]]; then
+    launchctl print "gui/$(id -u)/ai.hermes.gateway" 2>/dev/null | grep -q 'state = running' \
+      || launchctl print "user/$(id -u)/ai.hermes.gateway" 2>/dev/null | grep -q 'state = running'
+  else
+    if hermes gateway status 2>&1 | grep -qi "not running"; then return 1; fi
+    return 0
+  fi
+}
+gateway_stop() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user stop "$GATEWAY_UNIT" 2>/dev/null || systemctl stop "$GATEWAY_UNIT" 2>/dev/null || true
+  elif [[ "$(uname -s)" == Darwin ]]; then
+    launchctl bootout "gui/$(id -u)/ai.hermes.gateway" >/dev/null 2>&1 || true   # unload: KeepAlive must not resurrect it
+  else
+    hermes gateway stop >/dev/null 2>&1 || true
+  fi
+}
+gateway_start() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user start "$GATEWAY_UNIT" 2>/dev/null || systemctl start "$GATEWAY_UNIT" 2>/dev/null || hermes gateway start >/dev/null 2>&1
+  elif [[ "$(uname -s)" == Darwin ]]; then
+    local plist="$HOME/Library/LaunchAgents/ai.hermes.gateway.plist"
+    if [[ -f "$plist" ]]; then
+      launchctl bootstrap "gui/$(id -u)" "$plist" >/dev/null 2>&1 || true
+      launchctl kickstart "gui/$(id -u)/ai.hermes.gateway" >/dev/null 2>&1 || true
+    else
+      hermes gateway start >/dev/null 2>&1
+    fi
+  else
+    hermes gateway start >/dev/null 2>&1
+  fi
+}
+
+# ---------- watchdog ----------
+WD_STATE="$KERUX_STATE_DIR/watchdog.json"
+WD_LOG="$KERUX_STATE_DIR/watchdog.log"
+WD_CONF="$KERUX_STATE_DIR/watchdog.conf"
+
+wd_notify() {  # wd_notify <status> <message> — desktop + (optional) Slack DM to the first allow-listed user; transitions only
+  local status="$1" msg="$2"
+  local title="Kerux watchdog: $status"
+  if [[ "$(uname -s)" == Darwin ]]; then
+    osascript -e "display notification \"$(printf '%s' "$msg" | sed 's/"/\\"/g')\" with title \"$title\"" >/dev/null 2>&1 || true
+  elif command -v notify-send >/dev/null 2>&1; then
+    notify-send "$title" "$msg" >/dev/null 2>&1 || true
+  fi
+  # shellcheck disable=SC1090
+  [[ -f "$WD_CONF" ]] && source "$WD_CONF"
+  [[ "${NOTIFY_SLACK:-1}" == "1" && -f "$ENV_FILE" ]] || return 0
+  local bot users; bot="$(get_env SLACK_BOT_TOKEN)"; users="$(get_env SLACK_ALLOWED_USERS)"
+  [[ -n "$bot" && -n "$users" ]] || return 0
+  SLACK_BOT_TOKEN="$bot" "$(any_python)" - "${users%%,*}" "$(hostname -s)" "$title" "$msg" <<'PY' >/dev/null 2>&1 || true
+import json, os, sys, urllib.parse, urllib.request
+user, host, title, msg = sys.argv[1:5]
+tok = os.environ["SLACK_BOT_TOKEN"]
+def call(method, **p):
+    req = urllib.request.Request(f"https://slack.com/api/{method}", data=urllib.parse.urlencode(p).encode(),
+                                 headers={"Authorization": f"Bearer {tok}"})
+    return json.loads(urllib.request.urlopen(req, timeout=15).read())
+ch = call("conversations.open", users=user)["channel"]["id"]
+call("chat.postMessage", channel=ch, text=f":rotating_light: *{title}* on `{host}`\n{msg}")
+PY
+}
+
+wd_field() {  # wd_field <key> → value from the watchdog state file ("" when absent); never fails under errexit
+  [[ -f "$WD_STATE" ]] || { printf ''; return 0; }
+  sed -n "s/.*\"$1\": *\"\{0,1\}\([^\",}]*\)\"\{0,1\}.*/\1/p" "$WD_STATE" | head -n1 || true
+}
+
+wd_finish() {  # wd_finish <status> <reason> <action>
+  local status="$1" reason="$2" action="$3" now prev since fails
+  now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  prev="$(wd_field status)"; since="$(wd_field since)"; fails="$(wd_field consecutive_failures)"
+  [[ "$status" == "$prev" ]] || since="$now"
+  if [[ "$status" == ok || "$status" == recovered ]]; then fails=0; else fails=$(( ${fails:-0} + 1 )); fi
+  printf '{"status": "%s", "reason": "%s", "action": "%s", "checked_at": "%s", "since": "%s", "consecutive_failures": %s, "hermes_home": "%s"}\n' \
+    "$status" "$(printf '%s' "$reason" | sed 's/"/\\"/g')" "$action" "$now" "$since" "$fails" "$HERMES_HOME" > "$WD_STATE"
+  printf '%s %s %s%s\n' "$now" "$status" "$reason" "${action:+ [${action}]}" >> "$WD_LOG"
+  if [[ -f "$WD_LOG" && "$(wc -c < "$WD_LOG")" -gt 1048576 ]]; then tail -n 2000 "$WD_LOG" > "$WD_LOG.tmp" && mv "$WD_LOG.tmp" "$WD_LOG"; fi
+  if [[ "$status" != "$prev" && -n "$prev" ]]; then
+    case "$status" in
+      ok) wd_notify "$status" "gateway is back ($reason)" ;;
+      *)  wd_notify "$status" "$reason${action:+ — $action}" ;;
+    esac
+  fi
+  [[ -t 1 ]] && printf '[kerux watchdog] %s — %s%s\n' "$status" "$reason" "${action:+ [${action}]}"
+  return 0
+}
+
+watchdog_check() {
+  state_dir
+  local noact="${KERUX_WATCHDOG_NO_ACTION:-}"
+  # 1. the data disk must be the disk we recorded; otherwise stop everything and wait for it to come back.
+  if [[ -f "$DATADIR_STATE" ]]; then
+    local vmsg rc=0
+    vmsg="$(datadir_py verify --state "$DATADIR_STATE" 2>&1)" || rc=$?
+    if [[ "$rc" -ne 0 ]]; then
+      local action="none"
+      if gateway_running; then
+        [[ -n "$noact" ]] || gateway_stop
+        action="stopped gateway"
+      fi
+      wd_finish "$([[ "$rc" -eq 3 ]] && echo data-disk-foreign || echo data-disk-missing)" "$vmsg" "$action"
+      return 0
+    fi
+  fi
+  # 2. disk space on the data dir
+  local free_kb; free_kb="$(df -Pk "$HERMES_HOME" 2>/dev/null | awk 'NR==2 {print $4}')"
+  if [[ -n "$free_kb" && "$free_kb" -lt 1048576 ]]; then
+    wd_finish low-disk "only $((free_kb / 1024)) MiB free on $HERMES_HOME" "none"
+    return 0
+  fi
+  # 3. gateway alive?
+  if gateway_running; then
+    wd_finish ok "gateway running" "none"
+    return 0
+  fi
+  if [[ -n "$noact" ]]; then wd_finish down "gateway not running (no action: KERUX_WATCHDOG_NO_ACTION)" "none"; return 0; fi
+  gateway_start
+  sleep 8
+  if gateway_running; then
+    wd_finish recovered "gateway was down" "started gateway"
+  else
+    wd_finish down "gateway did not start — run: kerux status / kerux run" "start attempted"
+  fi
+}
+
+cmd_watchdog() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    check) need hermes; watchdog_check ;;
+    install)
+      need hermes; state_dir
+      local interval=120 scope=user slack=1
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --interval) interval="${2:?}"; shift 2 ;;
+          --system)   scope=system; shift ;;
+          --no-slack) slack=0; shift ;;
+          *) die "usage: kerux watchdog install [--interval SECONDS] [--system] [--no-slack]" ;;
+        esac
+      done
+      [[ "$interval" =~ ^[0-9]+$ && "$interval" -ge 30 ]] || die "--interval must be ≥ 30 seconds"
+      printf 'NOTIFY_SLACK=%s\n' "$slack" > "$WD_CONF"
+      timer_install kerux-watchdog "Kerux watchdog: keeps the gateway alive and guards the data disk" "interval:$interval" "$scope" "$SELF" watchdog check
+      log "state: $WD_STATE · log: $WD_LOG · notifications: desktop$([[ "$slack" == 1 ]] && echo ' + Slack DM to the first allow-listed user')" ;;
+    uninstall) timer_uninstall kerux-watchdog ;;
+    status)
+      timer_status kerux-watchdog
+      [[ -f "$WD_STATE" ]] && cat "$WD_STATE"
+      [[ -f "$WD_LOG" ]] && tail -n 5 "$WD_LOG"
+      [[ -f "$KERUX_STATE_DIR/last-backup" ]] && echo "last backup: $(cat "$KERUX_STATE_DIR/last-backup")"
+      return 0 ;;
+    *) die "usage: kerux watchdog install|uninstall|status|check" ;;
+  esac
+}
+
+# ---------- automations: duties (cron → channel) and signals (cron monitor mode) ----------
+# Both are plain Hermes cron jobs named "<kind>:<name>" so `hermes cron …` keeps working on them. Kerux adds the
+# naming, Slack delivery, the monitor-script catalog and wrapper generation; the job store stays Hermes' own.
+CRON_JOBS="$HERMES_HOME/cron/jobs.json"
+MONITORS_SRC="$KERUX_HOME/automations/monitors"
+MONITORS_DIR="$HERMES_HOME/scripts/kerux-monitors"
+SIGNALS_DIR="$HERMES_HOME/scripts/kerux-signals"
+
+valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] || die "name '$1' must be lowercase [a-z0-9._-], ≤64 chars"; }
+valid_channel() { [[ "$1" =~ ^[CDGU][A-Z0-9]{6,}$ ]] || die "--channel must be a Slack channel/user ID (C…, G…, D… or U…), not a name"; }
+
+# job_id <kind> <name> → prints the Hermes job id, or nothing.
+job_id() {
+  [[ -f "$CRON_JOBS" ]] || return 0
+  "$(hermes_python)" - "$CRON_JOBS" "$1:$2" <<'PY'
+import json, sys
+jobs = json.load(open(sys.argv[1])).get("jobs", [])
+print(next((j["id"] for j in jobs if j.get("name") == sys.argv[2]), ""))
+PY
+}
+
+list_jobs() {  # list_jobs <kind>
+  [[ -f "$CRON_JOBS" ]] || { log "no automations yet"; return 0; }
+  "$(hermes_python)" - "$CRON_JOBS" "$1" <<'PY'
+import json, sys
+prefix = sys.argv[2] + ":"
+rows = [j for j in json.load(open(sys.argv[1])).get("jobs", []) if str(j.get("name", "")).startswith(prefix)]
+if not rows:
+    print(f"no {sys.argv[2]} jobs"); sys.exit(0)
+print(f"{'NAME':<28} {'STATE':<9} {'SCHEDULE':<18} {'DELIVER':<20} {'LAST':<9} SOURCE")
+for j in sorted(rows, key=lambda j: j["name"]):
+    src = j.get("monitor_script") or j.get("monitor_url") or "-"
+    print(f"{j['name'][len(prefix):]:<28} {j.get('state') or ('active' if j.get('enabled') else 'paused'):<9} "
+          f"{str(j.get('schedule_display') or j.get('schedule', {}).get('display'))[:18]:<18} "
+          f"{str(j.get('deliver')):<20} {str(j.get('last_status') or '-'):<9} {src}")
+PY
+}
+
+# automation_create <kind> <name> <schedule> <channel> <prompt> [extra hermes args…]
+automation_create() {
+  local kind="$1" name="$2" schedule="$3" channel="$4" prompt="$5"; shift 5
+  need hermes; valid_name "$name"; valid_channel "$channel"
+  [[ -n "$prompt" ]] || die "a prompt is required (what should the agent do when this fires?)"
+  [[ -z "$(job_id "$kind" "$name")" ]] || die "$kind '$name' already exists (kerux $kind remove $name)"
+  local out id
+  out="$(hermes cron create "$schedule" "$prompt" --name "$kind:$name" --deliver "slack:$channel" --no-wrap-response "$@" 2>&1)" \
+    || { printf '%s\n' "$out" >&2; die "hermes cron create failed"; }
+  id="$(printf '%s\n' "$out" | sed -n 's/^Created job: \([0-9a-f]*\).*/\1/p' | head -n1)"
+  printf '%s\n' "$out" | grep -E '^(Created job|  Created PAUSED|  ⚠)' || true
+  [[ -n "$id" ]] && ok "$kind '$name' created (job $id) → slack:$channel every '$schedule'"
+  hermes gateway status 2>&1 | grep -qi "not running" && warn "gateway is not running: nothing fires until it is (kerux status)"
+  return 0
+}
+
+# automation_ctl <kind> <action> <name> → pause|resume|run|remove via the Hermes job id.
+automation_ctl() {
+  local kind="$1" action="$2" name="${3:-}" id
+  [[ -n "$name" ]] || die "usage: kerux $kind $action <name>"
+  need hermes
+  id="$(job_id "$kind" "$name")"; [[ -n "$id" ]] || die "no $kind named '$name' (kerux $kind list)"
+  hermes cron "$action" "$id"
+  if [[ "$action" == remove && "$kind" == signal && -f "$SIGNALS_DIR/$name.sh" ]]; then
+    rm -f "$SIGNALS_DIR/$name.sh"; ok "removed monitor wrapper $SIGNALS_DIR/$name.sh"
+  fi
+}
+
+# parse_automation_opts <kind> "$@" — fills globals A_NAME A_SCHEDULE A_CHANNEL A_PROMPT A_MONITOR A_MONITOR_ARGS
+# A_MONITOR_URL and the array A_EXTRA (pass-through flags for `hermes cron create`).
+parse_automation_opts() {
+  local kind="$1"; shift
+  A_NAME="${1:-}"; [[ -n "$A_NAME" && "$A_NAME" != -* ]] || die "usage: kerux $kind add <name> --every <schedule> --channel <id> … \"<prompt>\""
+  shift
+  A_SCHEDULE="" A_CHANNEL="" A_PROMPT="" A_MONITOR="" A_MONITOR_ARGS="" A_MONITOR_URL=""; A_EXTRA=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --every|--schedule) A_SCHEDULE="${2:?}"; shift 2 ;;
+      --channel|--to)     A_CHANNEL="${2:?}"; shift 2 ;;
+      --tz|--timezone)    A_EXTRA+=(--timezone "${2:?}"); shift 2 ;;
+      --skill)            A_EXTRA+=(--skill "${2:?}"); shift 2 ;;
+      --model)            A_EXTRA+=(--model "${2:?}" --pin); shift 2 ;;
+      --provider)         A_EXTRA+=(--provider "${2:?}"); shift 2 ;;
+      --reasoning)        A_EXTRA+=(--reasoning-effort "${2:?}"); shift 2 ;;
+      --workdir)          A_EXTRA+=(--workdir "${2:?}"); shift 2 ;;
+      --continuity)       A_EXTRA+=(--continuity); shift ;;
+      --no-catch-up)      A_EXTRA+=(--catch-up off); shift ;;
+      --paused)           A_EXTRA+=(--paused --paused-reason "created paused by kerux"); shift ;;
+      --monitor)          A_MONITOR="${2:?}"; shift 2 ;;
+      --args)             A_MONITOR_ARGS="${2:?}"; shift 2 ;;
+      --monitor-url)      A_MONITOR_URL="${2:?}"; shift 2 ;;
+      --) shift; A_PROMPT="$*"; break ;;
+      -*) die "unknown option '$1'" ;;
+      *)  A_PROMPT="$1"; shift ;;
+    esac
+  done
+  [[ -n "$A_SCHEDULE" ]] || die "--every <schedule> is required (e.g. '0 9 * * 1-5', 'every 30m', '15m')"
+  [[ -n "$A_CHANNEL" ]] || die "--channel <C…|U…> is required (Slack ID; copy it from the channel's details pane)"
+}
+
+cmd_duty() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    add|create)
+      parse_automation_opts duty "$@"
+      automation_create duty "$A_NAME" "$A_SCHEDULE" "$A_CHANNEL" "$A_PROMPT" ${A_EXTRA[@]+"${A_EXTRA[@]}"} ;;
+    list|ls)                 list_jobs duty ;;
+    run|pause|resume|remove) automation_ctl duty "$sub" "${1:-}" ;;
+    rm|delete)               automation_ctl duty remove "${1:-}" ;;
+    *) die "usage: kerux duty add|list|run|pause|resume|remove …" ;;
+  esac
+}
+
+install_monitors() {  # copy the catalog monitors into HERMES_HOME/scripts (cron scripts must live there)
+  mkdir -p "$MONITORS_DIR"
+  cp "$MONITORS_SRC"/*.py "$MONITORS_DIR/"
+  chmod 0755 "$MONITORS_DIR"/*.py
+}
+
+catalog_monitors() {  # names of shipped monitor scripts (without .py; helpers prefixed "_" are skipped)
+  local f
+  for f in "$MONITORS_SRC"/*.py; do
+    f="$(basename "$f" .py)"; [[ "$f" == _* ]] || printf '%s\n' "$f"
+  done
+}
+
+cmd_signal() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    add|create)
+      parse_automation_opts signal "$@"
+      if [[ -n "$A_MONITOR_URL" ]]; then
+        [[ -z "$A_MONITOR" ]] || die "--monitor and --monitor-url are mutually exclusive"
+        automation_create signal "$A_NAME" "$A_SCHEDULE" "$A_CHANNEL" "$A_PROMPT" --monitor-url "$A_MONITOR_URL" ${A_EXTRA[@]+"${A_EXTRA[@]}"}
+      else
+        [[ -n "$A_MONITOR" ]] || die "--monitor <catalog name|path> or --monitor-url <url> is required"
+        local script wrapper py
+        install_monitors
+        if [[ -f "$MONITORS_DIR/$A_MONITOR.py" ]]; then script="$MONITORS_DIR/$A_MONITOR.py"
+        elif [[ -f "$MONITORS_DIR/$A_MONITOR" ]]; then script="$MONITORS_DIR/$A_MONITOR"
+        elif [[ -f "$A_MONITOR" ]]; then script="$(cd "$(dirname "$A_MONITOR")" && pwd)/$(basename "$A_MONITOR")"
+        else die "monitor '$A_MONITOR' not found (catalog: $(catalog_monitors | tr '\n' ' '))"; fi
+        case "$script" in "$HERMES_HOME/scripts/"*) ;; *) die "monitor scripts must live under $HERMES_HOME/scripts/ (Hermes containment rule)";; esac
+        # Hermes runs monitor scripts without arguments and wants paths relative to $HERMES_HOME/scripts/,
+        # so each signal gets a one-line wrapper that carries the arguments.
+        py="$(hermes_python)"; mkdir -p "$SIGNALS_DIR"; wrapper="$SIGNALS_DIR/$A_NAME.sh"
+        printf '#!/usr/bin/env bash\n# kerux signal "%s" — generated; edit --args here or recreate the signal.\nexec %q %q %s\n' \
+          "$A_NAME" "$py" "$script" "$A_MONITOR_ARGS" > "$wrapper"
+        chmod 0755 "$wrapper"
+        CLEANUP_WRAPPER="$wrapper"; trap 'rm -f "${CLEANUP_WRAPPER:-}"' EXIT   # no orphan wrapper on any failure below
+        log "probing monitor once (stable output is required; errors abort)…"
+        bash "$wrapper" >/dev/null || die "monitor probe failed — fix credentials/arguments and retry"
+        automation_create signal "$A_NAME" "$A_SCHEDULE" "$A_CHANNEL" "$A_PROMPT" \
+          --monitor-script "kerux-signals/$A_NAME.sh" ${A_EXTRA[@]+"${A_EXTRA[@]}"}
+        CLEANUP_WRAPPER=""; trap - EXIT
+        ok "monitor wrapper: $wrapper"
+      fi ;;
+    list|ls)                 list_jobs signal ;;
+    run|pause|resume|remove) automation_ctl signal "$sub" "${1:-}" ;;
+    rm|delete)               automation_ctl signal remove "${1:-}" ;;
+    monitors)                catalog_monitors ;;
+    *) die "usage: kerux signal add|list|run|pause|resume|remove|monitors …" ;;
+  esac
+}
+
+main() {
+  local cmd="${1:-}"; shift || true
+  case "$cmd" in
+    init)          cmd_init "$@" ;;
+    slack-bootstrap) cmd_slack_bootstrap "$@" ;;
+    data-dir)      cmd_data_dir "$@" ;;
+    shellenv)      cmd_shellenv ;;
+    watchdog)      cmd_watchdog "$@" ;;
+    manifest)      cmd_manifest "$@" ;;
+    apply-profile) cmd_apply_profile "$@" ;;
+    connect)       cmd_connect "$@" ;;
+    disconnect)    cmd_disconnect "$@" ;;
+    doctor)        cmd_doctor "$@" ;;
+    status)        cmd_status "$@" ;;
+    start)         cmd_start "$@" ;;
+    stop)          cmd_stop "$@" ;;
+    restart)       cmd_restart "$@" ;;
+    run)           cmd_run "$@" ;;
+    logs)          cmd_logs "$@" ;;
+    service)       cmd_service "$@" ;;
+    model)         cmd_model "$@" ;;
+    restore)       cmd_restore "$@" ;;
+    test)          cmd_test "$@" ;;
+    engine)        cmd_engine "$@" ;;
+    backup)        cmd_backup "$@" ;;
+    upgrade)       cmd_upgrade "$@" ;;
+    secrets)       cmd_secrets "$@" ;;
+    heartbeat)     cmd_heartbeat "$@" ;;
+    duty)          cmd_duty "$@" ;;
+    signal)        cmd_signal "$@" ;;
+    version|-v|--version) cmd_version ;;
+    ""|help|-h|--help) usage ;;
+    *) die "unknown command '$cmd' (kerux help)" ;;
+  esac
+}
+
+main "$@"

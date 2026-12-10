@@ -1,0 +1,47 @@
+name: mysql
+title: MySQL / Aurora MySQL (read-only)
+category: database
+status: draft
+description: Schema inspection and SQL against MySQL-compatible databases using a read-only account.
+homepage: https://github.com/designcomputer/mysql_mcp_server
+requires: [uvx]
+timeout: 120
+server:
+  type: stdio
+  command: uvx
+  args: ["mysql-mcp-server"]
+  env:
+    MYSQL_HOST: "${env:KERUX_MYSQL_HOST}"
+    MYSQL_PORT: "${env:KERUX_MYSQL_PORT}"
+    MYSQL_USER: "${env:KERUX_MYSQL_USER}"
+    MYSQL_PASSWORD: "${env:KERUX_MYSQL_PASSWORD}"
+    MYSQL_DATABASE: "${env:KERUX_MYSQL_DATABASE}"
+  idle_timeout_seconds: 900
+secrets:
+  - key: KERUX_MYSQL_HOST
+    prompt: MySQL host (reader endpoint for Aurora)
+    secret: false
+  - key: KERUX_MYSQL_PORT
+    prompt: MySQL port
+    secret: false
+    hint: "3306"
+  - key: KERUX_MYSQL_USER
+    prompt: MySQL user (SELECT-only grants)
+    secret: false
+  - key: KERUX_MYSQL_PASSWORD
+    prompt: MySQL password
+  - key: KERUX_MYSQL_DATABASE
+    prompt: Default database/schema
+    secret: false
+policy:
+  trust: untrusted
+  default_mode: read-only
+  read_only_tools: []   # server exposes a single execute_sql tool; read-only is enforced by the DB account
+  write_tools: []
+  credential_guidance: >
+    GRANT SELECT only, on the schemas needed, to a dedicated user; point at a read replica / reader endpoint;
+    set max_statement_time / max_execution_time for the user. Credentials are the enforcement boundary here.
+  notes: >
+    Package choice to be confirmed by live test in Phase 2 (alternatives: benborla/mcp-server-mysql with
+    ALLOW_INSERT_OPERATION=false etc.). A Hermes pre-tool hook that rejects non-SELECT statements is a Phase 4
+    candidate as defence in depth; the database account stays the primary boundary.

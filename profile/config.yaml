@@ -1,0 +1,80 @@
+# Kerux hardened defaults for Hermes Agent v1.0.x.
+# Merged into ~/.hermes/config.yaml by `kerux apply-profile` (mappings merge, scalars/lists replace).
+# Every key below is documented at hermesagent.com/docs/user-guide/messaging/slack unless noted.
+# Operators override per deployment by editing ~/.hermes/config.yaml after apply (re-apply keeps your extra keys).
+
+# No telemetry, ever. Hermes' optional aggregate metrics are opt-in upstream and OFF by default; Kerux pins them off
+# so no consent prompt can flip them, and `kerux doctor` fails if these values change.
+telemetry:
+  shared_metrics:
+    enabled: false
+    send: false
+computer_use:
+  cua_telemetry: false   # third-party desktop-driver analytics (Hermes already disables it; pinned here)
+
+# No passive phone-home for version banners either: Kerux pins Hermes (kerux.lock) and upgrades are explicit
+# (`kerux upgrade`). Nothing on the host contacts a server unless an operator runs a command that needs it.
+updates:
+  check: false
+plugins:
+  auto_update_check_hours: 0
+
+# One isolated session per user even in shared channels; one user's /reset never clears another's context.
+group_sessions_per_user: true
+
+# Unknown users who DM the bot get a pairing prompt instead of silence or an answer.
+unauthorized_dm_behavior: "pair"
+
+# No voice transcription by default (enable per deployment once an STT provider is configured).
+stt_enabled: false
+
+slack:
+  # Channels: the bot only engages when @mentioned; threads it is part of keep working without re-mentioning.
+  require_mention: true
+  strict_mention: false
+  thread_require_mention: false
+  # Stay quiet when a message opens by addressing someone else ("@priya can you take this?").
+  ignore_other_user_mentions: true
+  unauthorized_dm_behavior: "pair"
+
+platforms:
+  slack:
+    reply_to_mode: "first"
+    typing_status_text: "is working…"
+    extra:
+      reply_in_thread: true
+      reply_broadcast: false
+      unfurl_links: false
+      unfurl_media: false
+      # Block Kit rendering (headers, lists, tables) with plain-text fallback; live tool cards in threads.
+      rich_blocks: true
+      native_task_cards: true
+      # Slack-native thumbs up/down on final replies (requires rich_blocks).
+      feedback_buttons: true
+      # Prompts pinned at the top of the bot's Messages tab (Agent view).
+      suggested_prompts:
+        title: "Start here"
+        prompts:
+          - title: "What can you do here?"
+            message: "What can you help me with in this workspace, and which systems are you connected to?"
+          - title: "Explain a decision"
+            message: "Find what we decided about <topic> and summarise it with links to the sources."
+          - title: "Investigate an issue"
+            message: "Investigate <ticket or error>: gather the facts from the connected systems and propose next steps."
+      # Ignore other bots/apps entirely (prevents bot-to-bot loops). Use "mentions" for multi-agent channels.
+      allow_bots: "none"
+
+# Live-typing replies: with the Agent-view app (assistant:write scope) Hermes uses Slack's native streaming
+# API; otherwise it falls back to edit-based streaming automatically.
+streaming:
+  enabled: true
+
+display:
+  platforms:
+    slack:
+      # Show "is running…" rather than the full command/path in shared channels.
+      live_status: verb
+
+# Unattended gateway sessions hard-stop on repeated identical failing tool calls (Hermes default; made explicit).
+tool_loop_guardrails:
+  non_interactive_hard_stop_enabled: true

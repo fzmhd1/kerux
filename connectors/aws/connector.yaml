@@ -1,0 +1,38 @@
+name: aws
+title: AWS (read-only)
+category: cloud
+status: candidate
+description: Read-only AWS account inspection, documentation search and AWS-maintained troubleshooting skills via the AWS MCP proxy.
+homepage: https://github.com/awslabs/mcp
+requires: [uvx]
+timeout: 180
+server:
+  type: stdio
+  command: uvx
+  args:
+    - "mcp-proxy-for-aws@latest"
+    - "https://aws-mcp.${env:KERUX_AWS_REGION}.api.aws/mcp"
+    - "--metadata"
+    - "INSTALL_SOURCE=aws-cli"
+  env:
+    AWS_REGION: "${env:KERUX_AWS_REGION}"
+secrets:
+  - key: KERUX_AWS_REGION
+    prompt: AWS region for the MCP endpoint (e.g. us-east-1)
+    secret: false
+policy:
+  trust: untrusted
+  default_mode: read-only
+  read_only:
+    args: ["--read-only"]   # proxy omits call_aws, run_script and get_presigned_url in this mode
+  read_only_tools: []
+  write_tools: []
+  credential_guidance: >
+    No API keys: credentials come from the boto3 chain — the EC2 instance role on AWS deployments, or a
+    named profile / SSO session on a laptop. Scope the role to the read-only actions you want exposed; the
+    proxy's --read-only flag limits tools, IAM limits data.
+  notes: >
+    With --read-only the proxy exposes six non-mutating tools (task polling, region inventory/availability,
+    AWS documentation search/read, AWS-maintained skill retrieval).
+    Removing --read-only (kerux connect aws --allow-writes) exposes call_aws/run_script — pair that with a
+    tightly scoped IAM policy and keep trust: untrusted so every call needs an approval tap.

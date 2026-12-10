@@ -1,0 +1,23 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install linters
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q shellcheck
+          python -m pip install --quiet cfn-lint yamllint pyyaml jsonschema
+      - name: Lint
+        run: scripts/lint.sh

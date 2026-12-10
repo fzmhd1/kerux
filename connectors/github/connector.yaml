@@ -1,0 +1,33 @@
+name: github
+title: GitHub
+category: code
+status: draft
+description: Repositories, pull requests, issues, code and discussions through GitHub's hosted MCP server.
+homepage: https://github.com/github/github-mcp-server
+timeout: 120
+server:
+  type: http
+  url: https://api.githubcopilot.com/mcp/
+  headers:
+    Authorization: "Bearer ${env:KERUX_GITHUB_TOKEN}"
+secrets:
+  - key: KERUX_GITHUB_TOKEN
+    prompt: GitHub fine-grained personal access token (read-only on the repos the bot may see)
+    url: https://github.com/settings/personal-access-tokens
+    hint: "Repository permissions: Contents, Issues, Pull requests, Metadata — Read. Grant write only for --allow-writes."
+policy:
+  trust: untrusted
+  default_mode: read-only
+  read_only:
+    headers:
+      # Header documented by github/github-mcp-server for the remote server's read-only mode.
+      # VERIFY exact header name/value during Phase 2 live test before marking this recipe `candidate`.
+      X-MCP-Readonly: "true"
+  read_only_tools: []   # fill from `kerux test github` output in Phase 2
+  write_tools: []
+  credential_guidance: >
+    Create the PAT from a dedicated service account, scoped to the repositories the bot needs, read-only.
+    Use a second token (and `kerux connect github --allow-writes`) if PR comments or issue creation are desired.
+  notes: >
+    Alternative if the hosted endpoint is not permitted by policy: run the self-hosted server binary
+    (`github-mcp-server stdio --read-only`) — change server.type to stdio in a local recipe copy.

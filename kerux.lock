@@ -1,0 +1,21 @@
+# Pins consumed by install.sh, bin/kerux and deploy/aws/userdata/bootstrap.sh.
+# Format: KEY=VALUE, shell-sourceable. Bump deliberately; see docs/operations.md#upgrades.
+
+# Hermes Agent release this Kerux version is tested against.
+# The upstream installer lands on the latest *stable* release; bootstrap records the
+# version it actually installed in ~/.hermes/kerux-installed.lock and `kerux doctor`
+# warns when it differs from this pin. (Exact-tag pinning via the installer: see PLAN.md open items.)
+HERMES_VERSION=v1.0.0
+
+# Hermes install channel passed to the upstream installer (stable|main).
+HERMES_CHANNEL=stable
+
+# Optional exact pin: the upstream installer accepts --commit <sha> (must be on the channel's branch).
+# v1.0.0 = 2e0157dd930767521e3f9ed1a7f61a7b59a0576d. Empty = follow the channel's latest release.
+HERMES_COMMIT=
+
+# Upstream installer URL (official domain per hermesagent.com/docs/getting-started/official-domains).
+HERMES_INSTALL_URL=https://hermesagent.com/install.sh
+
+# Kerux release (set by the release workflow; "main" for development checkouts).
+KERUX_VERSION=main

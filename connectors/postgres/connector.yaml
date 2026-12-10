@@ -1,0 +1,28 @@
+name: postgres
+title: PostgreSQL (read-only)
+category: database
+status: draft
+description: Schema inspection and read-only SQL against a PostgreSQL database.
+homepage: https://github.com/modelcontextprotocol/servers-archived/tree/main/src/postgres
+requires: [npx]
+timeout: 120
+server:
+  type: stdio
+  command: npx
+  args: ["-y", "@modelcontextprotocol/server-postgres", "${env:KERUX_POSTGRES_URL}"]
+  idle_timeout_seconds: 900
+secrets:
+  - key: KERUX_POSTGRES_URL
+    prompt: PostgreSQL connection URL for a READ-ONLY role (postgresql://user:pass@host:5432/db)
+policy:
+  trust: untrusted
+  default_mode: read-only
+  read_only_tools: []   # the reference server exposes `query` (runs inside a READ ONLY transaction)
+  write_tools: []
+  credential_guidance: >
+    Create a dedicated role with CONNECT + SELECT on the schemas the bot may read, a statement_timeout,
+    and no write grants. The connector cannot escalate beyond the role's privileges.
+  notes: >
+    The reference server is archived upstream; Phase 2 evaluates crystaldba/postgres-mcp
+    (`uvx postgres-mcp --access-mode=restricted`) as the maintained replacement and promotes this recipe to
+    `candidate` with the chosen package.

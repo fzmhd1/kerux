@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/fzmhd1/kerux/connectors/schema/connector.schema.json",
+  "title": "Kerux connector recipe",
+  "description": "Declarative description of an MCP-based connector. Rendered into a Hermes `mcp_servers` entry by lib/render_connector.py.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "title", "category", "status", "description", "server", "policy"],
+  "properties": {
+    "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{1,40}$", "description": "mcp_servers key and `kerux connect <name>` argument" },
+    "title": { "type": "string" },
+    "category": { "type": "string", "enum": ["code", "tickets", "docs", "cloud", "database", "observability", "incident", "crm", "chat", "other"] },
+    "status": { "type": "string", "enum": ["draft", "candidate", "verified"], "description": "draft = untested recipe; candidate = package chosen, pending live test; verified = tested with `hermes mcp test`" },
+    "description": { "type": "string" },
+    "homepage": { "type": "string", "format": "uri" },
+    "requires": { "type": "array", "items": { "type": "string" }, "description": "Host binaries the server needs on PATH (npx, uvx, …)" },
+    "timeout": { "type": "integer", "minimum": 5, "maximum": 3600 },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "type": "string", "enum": ["stdio", "http"] },
+        "command": { "type": "string" },
+        "args": { "type": "array", "items": { "type": "string" } },
+        "env": { "type": "object", "additionalProperties": { "type": "string" } },
+        "url": { "type": "string", "format": "uri" },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+        "transport": { "type": "string", "enum": ["sse"] },
+        "auth": { "type": "string", "enum": ["oauth"] },
+        "ssl_verify": { "type": ["boolean", "string"] },
+        "skip_preflight": { "type": "boolean" },
+        "keepalive_interval": { "type": "number" },
+        "lazy": { "type": "boolean" },
+        "idle_timeout_seconds": { "type": "integer" },
+        "max_lifetime_seconds": { "type": "integer" },
+        "single_instance": { "type": "boolean" }
+      },
+      "allOf": [
+        { "if": { "properties": { "type": { "const": "stdio" } } }, "then": { "required": ["command"] } },
+        { "if": { "properties": { "type": { "const": "http" } } }, "then": { "required": ["url"] } }
+      ]
+    },
+    "secrets": {
+      "type": "array",
+      "description": "Values the operator supplies; written to ~/.hermes/.env and referenced as ${env:KEY} in server.*",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "prompt"],
+        "properties": {
+          "key": { "type": "string", "pattern": "^KERUX_[A-Z0-9_]+$" },
+          "prompt": { "type": "string" },
+          "url": { "type": "string", "format": "uri" },
+          "secret": { "type": "boolean", "default": true, "description": "false for non-sensitive settings such as a base URL (still stored in .env)" },
+          "hint": { "type": "string" }
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trust", "default_mode"],
+      "properties": {
+        "trust": { "type": "string", "enum": ["untrusted", "full"], "description": "Hermes trust tier; untrusted = approval tap per tool call" },
+        "default_mode": { "type": "string", "enum": ["read-only", "read-write"] },
+        "read_only": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Added to the server definition only in read-only mode",
+          "properties": {
+            "env": { "type": "object", "additionalProperties": { "type": "string" } },
+            "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+            "args": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "read_only_tools": { "type": "array", "items": { "type": "string" }, "description": "tools.include list in read-only mode (empty = all server tools, rely on read_only.* / credentials)" },
+        "write_tools": { "type": "array", "items": { "type": "string" } },
+        "credential_guidance": { "type": "string", "description": "How to mint a least-privilege credential for this connector" },
+        "notes": { "type": "string" }
+      }
+    },
+    "skill": { "type": "boolean", "description": "true when connectors/<name>/SKILL.md ships and should be installed" }
+  }
+}

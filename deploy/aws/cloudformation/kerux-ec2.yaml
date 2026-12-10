@@ -1,0 +1,459 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Kerux - self-hosted Slack AI teammate on one hardened EC2 instance.
+  No inbound ports (Slack Socket Mode is outbound only); admin access via SSM Session Manager;
+  secrets in Secrets Manager; nightly backups to S3; CloudWatch logs and a gateway heartbeat alarm.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Network
+        Parameters: [VpcId, SubnetId, AssociatePublicIp]
+      - Label:
+          default: Instance
+        Parameters: [InstanceType, AmiId, RootVolumeSizeGiB]
+      - Label:
+          default: Slack (leave tokens blank to fill the secret out-of-band)
+        Parameters: [SlackBotToken, SlackAppToken, SlackAllowedUsers, SlackHomeChannel]
+      - Label:
+          default: Model provider
+        Parameters: [ModelProvider, BedrockModelId, ProviderApiKey]
+      - Label:
+          default: Operations
+        Parameters: [AlertEmail, BackupRetentionDays, LogRetentionDays, KeruxRepo, KeruxVersion]
+
+Parameters:
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the instance.
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Subnet with outbound internet access (public subnet with a public IP, or a private subnet behind NAT).
+  AssociatePublicIp:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: Assign a public IP (needed in a public subnet; set false behind NAT). No inbound rules exist either way.
+  InstanceType:
+    Type: String
+    Default: t4g.medium
+    Description: arm64 (Graviton) types pair with the default AmiId; pick the x86_64 AMI parameter for t3a/m6a types.
+    AllowedValues: [t4g.small, t4g.medium, t4g.large, m7g.medium, m7g.large, t3a.medium, t3a.large, m6a.large]
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: Amazon Linux 2023 via SSM public parameter. x86_64 alternative /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  RootVolumeSizeGiB:
+    Type: Number
+    Default: 30
+    MinValue: 20
+    MaxValue: 500
+  SlackBotToken:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: xoxb- Bot User OAuth Token. Optional here - you can instead write the kerux/<stack>/slack secret after deployment.
+  SlackAppToken:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: xapp- App-Level Token with connections:write (Socket Mode).
+  SlackAllowedUsers:
+    Type: String
+    Default: ''
+    Description: Comma-separated Slack member IDs allowed to use the bot (deny-by-default). Example U0123ABCD,U0456EFGH
+    AllowedPattern: '^$|^[UW][A-Z0-9]+(,[UW][A-Z0-9]+)*$'
+  SlackHomeChannel:
+    Type: String
+    Default: ''
+    Description: Optional channel ID (C...) for scheduled/cron output.
+    AllowedPattern: '^$|^[CG][A-Z0-9]+$'
+  ModelProvider:
+    Type: String
+    Default: bedrock
+    AllowedValues: [bedrock, anthropic, openai]
+    Description: bedrock uses the instance role (no API key leaves the account). anthropic/openai need ProviderApiKey.
+  BedrockModelId:
+    Type: String
+    Default: us.anthropic.claude-sonnet-4-6
+    Description: Bedrock model or inference-profile ID used when ModelProvider is bedrock.
+  ProviderApiKey:
+    Type: String
+    NoEcho: true
+    Default: ''
+    Description: API key for anthropic/openai providers (ignored for bedrock).
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional email for the gateway-down alarm (SNS subscription must be confirmed).
+    AllowedPattern: '^$|^[^@\s]+@[^@\s]+\.[^@\s]+$'
+  BackupRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 3650
+  LogRetentionDays:
+    Type: Number
+    Default: 90
+    AllowedValues: [7, 14, 30, 60, 90, 120, 180, 365, 400, 545, 731, 1827, 3653]
+  KeruxRepo:
+    Type: String
+    Default: fzmhd1/kerux
+    Description: GitHub owner/repo to install Kerux from.
+    AllowedPattern: '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$'
+  KeruxVersion:
+    Type: String
+    Default: main
+    Description: Kerux git tag or branch (pin to a vX.Y.Z tag for production).
+
+Conditions:
+  HasAlertEmail: !Not [!Equals [!Ref AlertEmail, '']]
+  UseBedrock: !Equals [!Ref ModelProvider, bedrock]
+  IsAnthropic: !Equals [!Ref ModelProvider, anthropic]
+  AssociatePublicIpCondition: !Equals [!Ref AssociatePublicIp, 'true']
+
+Resources:
+  # ---------------------------------------------------------------- secrets
+  SlackSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'kerux/${AWS::StackName}/slack'
+      Description: Kerux Slack tokens and access policy; rendered into ~/.hermes/.env on the instance.
+      SecretString: !Sub '{"SLACK_BOT_TOKEN":"${SlackBotToken}","SLACK_APP_TOKEN":"${SlackAppToken}","SLACK_ALLOWED_USERS":"${SlackAllowedUsers}","SLACK_HOME_CHANNEL":"${SlackHomeChannel}"}'
+      Tags:
+        - Key: 'kerux:stack'
+          Value: !Ref AWS::StackName
+
+  ProviderSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'kerux/${AWS::StackName}/provider'
+      Description: Model-provider API key (empty when using Bedrock).
+      SecretString: !If
+        - UseBedrock
+        - '{}'
+        - !If
+          - IsAnthropic
+          - !Sub '{"ANTHROPIC_API_KEY":"${ProviderApiKey}"}'
+          - !Sub '{"OPENAI_API_KEY":"${ProviderApiKey}"}'
+      Tags:
+        - Key: 'kerux:stack'
+          Value: !Ref AWS::StackName
+
+  # ---------------------------------------------------------------- storage & logs
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-backups
+            Status: Enabled
+            Prefix: backups/
+            ExpirationInDays: !Ref BackupRetentionDays
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 7
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 2
+      Tags:
+        - Key: 'kerux:stack'
+          Value: !Ref AWS::StackName
+
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref BackupBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt BackupBucket.Arn
+              - !Sub '${BackupBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/kerux/${AWS::StackName}'
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ---------------------------------------------------------------- IAM
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Kerux instance role - SSM access, own secrets, backup bucket, heartbeat metric, optional Bedrock.
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy'
+      Policies:
+        - PolicyName: kerux-secrets
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadOwnSecrets
+                Effect: Allow
+                Action:
+                  - 'secretsmanager:GetSecretValue'
+                  - 'secretsmanager:DescribeSecret'
+                Resource:
+                  - !Ref SlackSecret
+                  - !Ref ProviderSecret
+                  - !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:kerux/${AWS::StackName}/connectors/*'
+              - Sid: ListSecretsForConnectorDiscovery
+                Effect: Allow
+                Action: 'secretsmanager:ListSecrets'
+                Resource: '*'
+        - PolicyName: kerux-backups
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - 's3:ListBucket'
+                  - 's3:GetBucketLocation'
+                Resource: !GetAtt BackupBucket.Arn
+              - Effect: Allow
+                Action:
+                  - 's3:PutObject'
+                  - 's3:GetObject'
+                  - 's3:AbortMultipartUpload'
+                Resource: !Sub '${BackupBucket.Arn}/backups/*'
+        - PolicyName: kerux-telemetry
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: 'cloudwatch:PutMetricData'
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    'cloudwatch:namespace': Kerux
+              - Effect: Allow
+                Action: 'cloudformation:SignalResource'
+                Resource: !Ref AWS::StackId
+        - !If
+          - UseBedrock
+          - PolicyName: kerux-bedrock
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Sid: Inference
+                  Effect: Allow
+                  Action:
+                    - 'bedrock:InvokeModel'
+                    - 'bedrock:InvokeModelWithResponseStream'
+                  Resource: '*'
+                - Sid: ModelDiscovery
+                  Effect: Allow
+                  Action:
+                    - 'bedrock:ListFoundationModels'
+                    - 'bedrock:ListInferenceProfiles'
+                    - 'bedrock:GetInferenceProfile'
+                  Resource: '*'
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: 'kerux:stack'
+          Value: !Ref AWS::StackName
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref InstanceRole]
+
+  # ---------------------------------------------------------------- network
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Kerux - no inbound; outbound HTTPS only (Slack Socket Mode, package/model APIs) plus Amazon Time Sync.
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - Description: HTTPS to Slack, GitHub, hermesagent.com, PyPI/npm, AWS APIs
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - Description: Amazon Time Sync Service
+          IpProtocol: udp
+          FromPort: 123
+          ToPort: 123
+          CidrIp: 169.254.169.123/32
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-kerux'
+        - Key: 'kerux:stack'
+          Value: !Ref AWS::StackName
+
+  # ---------------------------------------------------------------- compute
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub '${AWS::StackName}-kerux'
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeType: gp3
+              VolumeSize: !Ref RootVolumeSizeGiB
+              Encrypted: true
+              DeleteOnTermination: true
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            AssociatePublicIpAddress: !If [AssociatePublicIpCondition, true, false]
+            SubnetId: !Ref SubnetId
+            Groups: [!Ref SecurityGroup]
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub '${AWS::StackName}-kerux'
+              - Key: 'kerux:stack'
+                Value: !Ref AWS::StackName
+          - ResourceType: volume
+            Tags:
+              - Key: 'kerux:stack'
+                Value: !Ref AWS::StackName
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            set -euo pipefail
+            exec > >(tee -a /var/log/kerux-bootstrap.log | logger -t kerux-bootstrap) 2>&1
+            export KERUX_STACK="${AWS::StackName}"
+            export KERUX_REGION="${AWS::Region}"
+            export KERUX_REPO="${KeruxRepo}"
+            export KERUX_VERSION="${KeruxVersion}"
+            export KERUX_MODEL_PROVIDER="${ModelProvider}"
+            export KERUX_BEDROCK_MODEL_ID="${BedrockModelId}"
+            export KERUX_BACKUP_BUCKET="${BackupBucket}"
+            export KERUX_LOG_GROUP="${LogGroup}"
+            dnf install -y -q aws-cfn-bootstrap git tar
+            curl -fsSL "https://raw.githubusercontent.com/${KeruxRepo}/${KeruxVersion}/deploy/aws/userdata/bootstrap.sh" -o /usr/local/sbin/kerux-bootstrap
+            chmod 0755 /usr/local/sbin/kerux-bootstrap
+            rc=0
+            /usr/local/sbin/kerux-bootstrap || rc=$?
+            /opt/aws/bin/cfn-signal -e "$rc" --stack "${AWS::StackName}" --resource Instance --region "${AWS::Region}"
+
+  Instance:
+    Type: AWS::EC2::Instance
+    CreationPolicy:
+      ResourceSignal:
+        Timeout: PT30M
+        Count: 1
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-kerux'
+        - Key: 'kerux:stack'
+          Value: !Ref AWS::StackName
+
+  # ---------------------------------------------------------------- alarms
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: HasAlertEmail
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-kerux-alerts'
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  RecoveryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Recover the Kerux instance on underlying host failure.
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_System
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref Instance
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Sub 'arn:${AWS::Partition}:automate:${AWS::Region}:ec2:recover'
+
+  HeartbeatAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Kerux gateway heartbeat missing or 0 for 10 minutes (service down or tokens not configured).
+      Namespace: Kerux
+      MetricName: GatewayHeartbeat
+      Dimensions:
+        - Name: Stack
+          Value: !Ref AWS::StackName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: !If
+        - HasAlertEmail
+        - [!Ref AlertTopic]
+        - !Ref AWS::NoValue
+      OKActions: !If
+        - HasAlertEmail
+        - [!Ref AlertTopic]
+        - !Ref AWS::NoValue
+
+Outputs:
+  InstanceId:
+    Value: !Ref Instance
+  SsmSession:
+    Description: Shell on the host (no SSH, no inbound ports).
+    Value: !Sub 'aws ssm start-session --target ${Instance} --region ${AWS::Region}'
+  SlackSecretArn:
+    Description: Fill/rotate with aws secretsmanager put-secret-value, then run `kerux secrets sync` on the host.
+    Value: !Ref SlackSecret
+  ProviderSecretArn:
+    Value: !Ref ProviderSecret
+  ConnectorSecretPrefix:
+    Description: Create connector secrets as kerux/<stack>/connectors/<name> holding a flat JSON of KERUX_* keys.
+    Value: !Sub 'kerux/${AWS::StackName}/connectors/'
+  BackupBucket:
+    Value: !Ref BackupBucket
+  LogGroup:
+    Value: !Ref LogGroup
+  HeartbeatAlarm:
+    Value: !Ref HeartbeatAlarm

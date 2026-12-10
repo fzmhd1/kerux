@@ -1,0 +1,13 @@
+Kerux
+Copyright 2026 The Kerux Authors
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this
+project except in compliance with the License. You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+This project configures and deploys Hermes Agent (https://github.com/NousResearch/hermes-agent),
+Copyright (c) 2025 Nous Research, licensed under the MIT License. Hermes Agent is not bundled in
+this repository; it is installed on the target machine by its own installer at a version pinned in
+kerux.lock. Kerux is an independent community project and is not affiliated with or endorsed by
+Nous Research or Slack Technologies, LLC.

@@ -1,0 +1,49 @@
+name: atlassian
+title: Jira & Confluence
+category: tickets
+status: candidate
+description: Jira issues/JQL and Confluence pages/CQL through the mcp-atlassian server (Cloud or Server/DC).
+homepage: https://github.com/sooperset/mcp-atlassian
+requires: [uvx]
+timeout: 120
+server:
+  type: stdio
+  command: uvx
+  args: ["mcp-atlassian"]
+  env:
+    JIRA_URL: "${env:KERUX_JIRA_URL}"
+    JIRA_USERNAME: "${env:KERUX_ATLASSIAN_EMAIL}"
+    JIRA_API_TOKEN: "${env:KERUX_ATLASSIAN_API_TOKEN}"
+    CONFLUENCE_URL: "${env:KERUX_CONFLUENCE_URL}"
+    CONFLUENCE_USERNAME: "${env:KERUX_ATLASSIAN_EMAIL}"
+    CONFLUENCE_API_TOKEN: "${env:KERUX_ATLASSIAN_API_TOKEN}"
+  idle_timeout_seconds: 900
+secrets:
+  - key: KERUX_JIRA_URL
+    prompt: Jira base URL (e.g. https://yourorg.atlassian.net)
+    secret: false
+  - key: KERUX_CONFLUENCE_URL
+    prompt: Confluence base URL (e.g. https://yourorg.atlassian.net/wiki)
+    secret: false
+  - key: KERUX_ATLASSIAN_EMAIL
+    prompt: Atlassian account email the API token belongs to
+    secret: false
+  - key: KERUX_ATLASSIAN_API_TOKEN
+    prompt: Atlassian API token
+    url: https://id.atlassian.com/manage-profile/security/api-tokens
+policy:
+  trust: untrusted
+  default_mode: read-only
+  read_only:
+    env:
+      READ_ONLY_MODE: "true"   # mcp-atlassian disables all mutating tools when set
+  read_only_tools: []          # fill from live tool list in Phase 2 (jira_search, jira_get_issue, confluence_search, …)
+  write_tools: []
+  credential_guidance: >
+    Use a dedicated service account with browse/read permissions on the projects and spaces the bot should see.
+    Jira/Confluence permissions, not the connector, define what is visible.
+  notes: >
+    Same server family used by several production Hermes deployments (tool names jira_search,
+    confluence_search, …).
+    The official Atlassian remote MCP (https://mcp.atlassian.com/v1/mcp, OAuth) is a possible alternative via
+    server.type http + auth oauth once verified.

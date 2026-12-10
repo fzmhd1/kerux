@@ -1,0 +1,23 @@
+# secrets — never commit
+.env
+*.env
+!profile/.env.example
+slack-manifest.json
+*.pem
+*.key
+
+# local state
+.hermes/
+*.zip
+*.log
+.DS_Store
+
+# python
+__pycache__/
+*.pyc
+.venv/
+
+# cfn/terraform
+.cfnlintrc.local
+*.tfstate*
+.terraform/
