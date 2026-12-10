@@ -1,0 +1,49 @@
+name: Bug report
+description: Something in Kerux does not behave as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks. Please **redact tokens, member IDs and hostnames** before pasting anything.
+        Security problems: do not file them here — use *Security → Report a vulnerability* (see SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got.
+    validations:
+      required: true
+  - type: dropdown
+    id: host
+    attributes:
+      label: Where Kerux runs
+      options:
+        - Laptop / VM (macOS)
+        - Laptop / VM (Linux)
+        - Encrypted external SSD (kerux data-dir)
+        - Linux home box (deploy/local/bootstrap.sh)
+        - AWS CloudFormation stack
+        - Other (say below)
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: Versions
+      description: Output of `kerux version` (Kerux + engine pin) and your OS.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: kerux doctor
+      description: Output of `kerux doctor`, redacted.
+      render: shell
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Relevant lines from `kerux logs` (gateway) or the bootstrap log, redacted.
+      render: shell

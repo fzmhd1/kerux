@@ -5,7 +5,7 @@
 #
 # Environment overrides:
 #   KERUX_REPO=owner/repo      source repository (default fzmhd1/kerux)
-#   KERUX_VERSION=<tag|branch> Kerux version to install (default: main)
+#   KERUX_VERSION=<tag|branch> Kerux version to install (default: the latest GitHub release; `main` when none is published)
 #   KERUX_HOME=<dir>           Kerux checkout location (default: ~/.kerux)
 #   HERMES_HOME=<dir>          Hermes data directory (default: ~/.hermes)
 #   KERUX_BIN_DIR=<dir>        where the `kerux` launcher goes (default: ~/.local/bin)
@@ -16,7 +16,14 @@
 set -euo pipefail
 
 KERUX_REPO="${KERUX_REPO:-fzmhd1/kerux}"
-KERUX_VERSION="${KERUX_VERSION:-main}"
+latest_release() {  # highest vX.Y.Z tag on the remote (plain git, no API rate limit); empty when offline, private or untagged
+  GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs --sort=-v:refname "https://github.com/$KERUX_REPO" 'v[0-9]*' 2>/dev/null \
+    | sed -n 's|.*refs/tags/\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' | head -n 1
+}
+if [[ -z "${KERUX_VERSION:-}" ]]; then
+  KERUX_VERSION="$(latest_release || true)"
+  KERUX_VERSION="${KERUX_VERSION:-main}"
+fi
 KERUX_HOME="${KERUX_HOME:-$HOME/.kerux}"
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 BIN_DIR="${KERUX_BIN_DIR:-$HOME/.local/bin}"

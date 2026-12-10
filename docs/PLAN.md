@@ -272,7 +272,10 @@ Tasks
 4. Threat model and audit trail (`docs/security.md`): trust boundaries, prompt-injection posture, secret lifecycle,
    rotation runbook, log shipping and "who asked what" queries.
 5. Channel policy pack (`profile/policies/*.yaml`), supply chain (checksums, Sigstore later, Dependabot).
-6. Release v0.1.0: CHANGELOG, GitHub Release with assets, Launch Stack button.
+6. Release v0.1.0: CHANGELOG, GitHub Release with assets, Launch Stack button. **v0.1.0 tagged 2026-12-10**
+   (pre-alpha, repo still private): `CHANGELOG.md`, release-notes automation (`.github/release.yml`), issue forms,
+   PR template, `install.sh` defaults to the latest published release. Still open: the Launch Stack button (needs
+   a public, versioned S3 key for the template), release assets, the 1280×640 social preview upload (UI only).
 
 ### Phase 5 — Distribution & scale
 

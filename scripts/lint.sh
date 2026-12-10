@@ -28,7 +28,8 @@ fi
 step "yamllint"
 if have yamllint; then
   yamllint -d '{extends: default, rules: {line-length: {max: 160}, document-start: disable, truthy: disable, comments-indentation: disable}}' \
-    profile/config.yaml connectors/*/connector.yaml automations/blueprints/*.yaml plugin/kerux/plugin.yaml .github/workflows/*.yml && echo ok || status=1
+    profile/config.yaml connectors/*/connector.yaml automations/blueprints/*.yaml plugin/kerux/plugin.yaml \
+    .github/workflows/*.yml .github/ISSUE_TEMPLATE/*.yml .github/release.yml && echo ok || status=1
 else
   echo "yamllint not installed — skipped (optional)"
 fi

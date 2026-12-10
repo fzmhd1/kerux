@@ -17,5 +17,5 @@ HERMES_COMMIT=
 # Upstream installer URL (official domain per hermesagent.com/docs/getting-started/official-domains).
 HERMES_INSTALL_URL=https://hermesagent.com/install.sh
 
-# Kerux release (set by the release workflow; "main" for development checkouts).
-KERUX_VERSION=main
+# Kerux release ("main" or "X.Y.Z-dev" on development checkouts; the exact version on a tagged release).
+KERUX_VERSION=0.1.0

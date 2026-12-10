@@ -34,7 +34,30 @@ the Python version Hermes installs (3.14) and must run with only the standard li
 
 ## Commits and releases
 
-Conventional commits (`feat:`, `fix:`, `docs:`, `deploy:`). Releases are tags `vX.Y.Z`; the release
-workflow publishes `install.sh` and the CloudFormation template as release assets.
+Conventional commits (`feat:`, `fix:`, `docs:`, `deploy:`). Label pull requests for the release notes
+(`enhancement`, `bug`, `security`, `connector`, `blueprint`, `deploy`, `engine`, `documentation`, `breaking`;
+`.github/release.yml` groups them) and add a line under *Unreleased* in `CHANGELOG.md`.
+
+Releasing `vX.Y.Z`: set `KERUX_VERSION=X.Y.Z` in `kerux.lock`, move the changelog entry under a dated heading,
+commit, `git tag -a vX.Y.Z`, push the tag, create the GitHub release (generate notes, paste the changelog
+section on top), then set `KERUX_VERSION=X.Y+1.0-dev`. `install.sh` installs the latest published release by
+default, so a tag is live for new installs the moment its release exists. Bugs in the Slack app flow or the
+installer warrant a patch release rather than a hot-fixed `main`.
+
+## Repository layout
+
+```
+install.sh                 one-line installer (engine + the kerux CLI; latest release by default)
+bin/kerux                  the operator CLI (Bash); lib/*.py are its stdlib+PyYAML helpers
+profile/                   SOUL.md persona, hardened config.yaml, skills, locale overrides
+plugin/kerux/              the Slack control surface (engine plugin: status card, Allow button, blueprints)
+connectors/                connector catalog (connector.yaml + optional SKILL.md per system) + JSON schema
+automations/               monitors (signals) and blueprints (ready-made duties/signals)
+deploy/aws/                CloudFormation template + EC2 user-data bootstrap
+deploy/local/              bootstrap for an always-on Linux home box
+docs/                      everything an operator or reviewer reads
+scripts/                   lint.sh (the whole test suite), rename.sh
+tests/                     stdlib tests with fake Slack/AWS APIs; CI runs them via scripts/lint.sh
+```
 
 By contributing you agree your contributions are licensed under Apache-2.0.

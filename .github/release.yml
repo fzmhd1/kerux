@@ -1,0 +1,23 @@
+# Auto-generated release notes (GitHub → Releases → "Generate release notes"), grouped by PR label.
+changelog:
+  exclude:
+    labels: [skip-changelog]
+  categories:
+    - title: Breaking changes
+      labels: [breaking]
+    - title: Security
+      labels: [security]
+    - title: Features
+      labels: [enhancement]
+    - title: Connectors and blueprints
+      labels: [connector, blueprint]
+    - title: Fixes
+      labels: [bug]
+    - title: Deployment and operations
+      labels: [deploy]
+    - title: Engine pin and dependencies
+      labels: [engine, dependencies]
+    - title: Documentation
+      labels: [documentation]
+    - title: Other changes
+      labels: ["*"]

@@ -1,90 +1,121 @@
 # Kerux
 
-> **Working name.** *Kerux* (κῆρυξ) is Ancient Greek for "herald". Rename the whole
-> project in one command: `scripts/rename.sh <newname>`.
+**κῆρυξ, the herald: a Slack teammate you host yourself.**
 
-**Kerux is an open-source, self-hosted AI teammate for Slack.** It runs on your laptop, a disk you own, a home box or
-your AWS account; its engine is [Hermes Agent](https://github.com/NousResearch/hermes-agent) (MIT), pinned and configured, never forked.
-Install it into your own Slack workspace and your own AWS account in minutes, connect it to the systems your
-team already uses (GitHub, Jira/Confluence, AWS, databases, …), and run it with enterprise controls:
-allow-lists, read-only connectors by default, approval gates for writes, secrets in AWS Secrets Manager,
-audit logs, backups, and no inbound ports.
+[![CI](https://github.com/fzmhd1/kerux/actions/workflows/ci.yml/badge.svg)](https://github.com/fzmhd1/kerux/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/fzmhd1/kerux?include_prereleases&sort=semver)](https://github.com/fzmhd1/kerux/releases)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+[![Telemetry](https://img.shields.io/badge/telemetry-none-brightgreen)](PRIVACY.md)
 
-Status: **pre-alpha — planning and scaffolding.** See [`docs/PLAN.md`](docs/PLAN.md) for the implementation plan.
+Kerux answers questions and does small jobs in your Slack, grounded in the systems your team already uses
+(GitHub, Jira/Confluence, AWS, databases), and it runs on hardware you own: a laptop, an encrypted external SSD,
+an always-on home box, or your own AWS account.
 
-## Why
+- **No inbound ports.** Slack Socket Mode: the host opens one outbound WebSocket. Nothing listens.
+- **No telemetry.** None in the code, the engine's opt-in metrics pinned off, CI fails if any is ever added. → [`PRIVACY.md`](PRIVACY.md)
+- **Deny by default.** An allow-list decides who may talk to it, connectors are read-only, and every write needs an approval tap in Slack.
 
-Hermes Agent already ships a production-grade Slack adapter (Socket Mode, slash commands, threads, Block Kit,
-approval buttons, per-channel skills, allow-lists, multi-workspace). What it does not ship is the
-*productised path* an organisation needs to adopt it:
+> **Status: pre-alpha.** Everything below is implemented and tested against fake Slack and AWS APIs; the first run
+> against a live Slack workspace is still pending. Expect rough edges. Plan of record: [`docs/PLAN.md`](docs/PLAN.md).
 
-| Need | Kerux provides |
-|---|---|
-| "Install this into our Slack in a few steps" | `install.sh` + `kerux init`: the Slack app is created and installed for you (two clicks), tokens never pass through chat |
-| "Run it in our AWS, not someone else's" | One-click CloudFormation stack: hardened EC2, IAM least privilege, Secrets Manager, backups, CloudWatch, SSM access — no inbound ports |
-| "Connect it to our tools safely" | A connector catalog (MCP-based) with read-only defaults, approval-gated writes and `kerux connect <name>` |
-| "Pass a security review" | Threat model, hardened defaults, secret handling, token rotation, audit logging, upgrade and DR runbooks |
-| "Keep it running" | Boot-time systemd service, heartbeat alarms, nightly backups to S3, `kerux doctor` |
+<!-- demo slot: ≤10 MB MP4 after the first live run — first 10 s: @mention → grounded answer → approval tap before a write -->
 
-Kerux is a thin, opinionated layer. It does **not** fork Hermes; it pins a Hermes release and configures it.
-
-## Yours: no telemetry, built to be modified
-
-- **Nothing phones home.** No analytics, no usage statistics, no crash reports, no version pings; CI fails if
-  any such SDK or endpoint is added, and `kerux doctor` checks that Hermes' own opt-in metrics stay off.
-  The only network traffic is what *you* configured: Slack, your model provider, your connectors.
-  Details: [`PRIVACY.md`](PRIVACY.md).
-- **Designed to be changed.** Persona, team rules, access policy, connectors, automations, skills, deployment
-  — every behaviour is a plain file meant to be edited, and the whole thing can be forked and renamed in one
-  command. Start at [`docs/customizing.md`](docs/customizing.md).
-
-## Quickstart (target experience — Phase 1)
+## Install: one command, two clicks
 
 ```bash
-# 1. On a laptop, VM or EC2 instance (Linux/macOS):
-curl -fsSL https://raw.githubusercontent.com/fzmhd1/kerux/main/install.sh | bash
-
-# 2. Create the Slack app from the generated manifest, paste the two tokens, pick a model provider:
-kerux init
-
-# 3. Invite the bot to a channel and talk to it:
-#    /invite @Kerux   →   @Kerux what changed in our repo this week?
+curl -fsSL https://raw.githubusercontent.com/fzmhd1/kerux/main/install.sh | bash   # engine + kerux CLI
+kerux init                                                                         # creates the Slack app for you
 ```
 
-On AWS: **Launch Stack** → fill in the two Slack tokens and your Slack member ID → the instance bootstraps
-itself and the bot comes online. Details: [`docs/aws-deployment.md`](docs/aws-deployment.md).
+`kerux init` generates the Slack app manifest, creates and installs the app in your workspace — you paste a
+12-hour App Configuration token and click **Allow**; tokens never pass through chat — mints the Socket Mode
+token, makes you the first allowed user, applies the hardened profile and asks you to pick a model provider.
+Then `/invite @Kerux` in a channel and @mention it.
 
-## Repository layout
+| Where it runs | How |
+|---|---|
+| Laptop or personal VM | `kerux service install` — background service, starts at login |
+| Encrypted external SSD you carry between machines | `kerux init --data-dir /Volumes/Kerux/hermes` + `kerux watchdog install` → [local hosting](docs/local-hosting.md) |
+| Always-on Linux home box | `deploy/local/bootstrap.sh` → service user, system unit bound to the data disk, watchdog, nightly backups |
+| Your AWS account | One CloudFormation stack: hardened EC2, Secrets Manager, S3 backups, CloudWatch, SSM — no inbound rules → [AWS deployment](docs/aws-deployment.md) |
 
+## What you get
+
+| You want to… | Kerux |
+|---|---|
+| Ask it things it can actually check | Connectors (MCP) to GitHub, Jira/Confluence, AWS, PostgreSQL, MySQL — `kerux connect <name>`; answers cite ticket keys, PR numbers, paths, tables |
+| Make it proactive without opening a port | **Duties** (scheduled prompts posted to a channel or DM) and **signals** (it speaks only when a cheap monitor's output changes) — six ready-made [blueprints](docs/slack-control.md#blueprints-ready-made-duties-and-signals) |
+| Run it like a service | `kerux doctor`, `kerux backup` (verified archives, pruning, S3 or a NAS), `kerux watchdog`, boot-time units, heartbeat alarm on AWS |
+| Operate it from Slack | `/hermes kerux status` card; operators get an **Allow / Ignore** button when someone new messages the bot → [Slack as the control surface](docs/slack-control.md) |
+| Pass a security review | the table below, [`docs/security.md`](docs/security.md), [`PRIVACY.md`](PRIVACY.md), [`SECURITY.md`](SECURITY.md) |
+| Change anything | Persona, team rules, access policy, connectors, automations, skills, deployment — all plain files → [Make it yours](docs/customizing.md) |
+
+## Security posture (defaults, not add-ons)
+
+| Concern | Default |
+|---|---|
+| Who can talk to it | Deny by default. `kerux init` refuses to start a bot without an allow-list; newcomers who DM the bot get a pairing prompt and operators get an Allow/Ignore button |
+| Network | Socket Mode, outbound only. The AWS stack's security group has no inbound rules; shell access is SSM, no key pair |
+| Writes | Connectors ship with read-only token scopes **and** a read-only tool filter, at `trust: untrusted`: any call that could change something asks for an approval tap first. Writes are opt-in per connector |
+| Slash commands | Operators get every command; everyone else a session-scoped set (no model switching, approval mode, restart or `/yolo`) |
+| Secrets | `.env` mode 0600 on the host; AWS Secrets Manager on EC2; never in config, CloudFormation outputs or logs; rotation runbook |
+| Model traffic | The provider you choose. Bedrock keeps prompts inside your AWS account; any OpenAI-compatible endpoint works, including a local one |
+| Data at rest | Your disk — encrypted external SSD or encrypted EBS; filesystem checks before the data dir is used; verified backups you can restore anywhere with `kerux restore` |
+| Telemetry | None. Profile pins the engine's opt-in metrics and version pings off; `kerux doctor` checks; CI blocks any analytics SDK |
+| Supply chain | Pinned engine release in `kerux.lock`; CI runs shellcheck, cfn-lint, yamllint, schema tests, a secret scan and the no-telemetry guard |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    P["People in Slack<br/>DM · @mention · slash commands"] -->|"Socket Mode — one outbound WebSocket, no inbound ports"| K
+    subgraph H["Your host — laptop · encrypted SSD · home box · your AWS account"]
+        K["Kerux gateway"] --> A["Agent engine (pinned release)"]
+        A -->|"read-only by default · approval tap before any write"| C["Connectors over MCP<br/>GitHub · Jira/Confluence · AWS · PostgreSQL · MySQL"]
+        A --- D[("Data dir<br/>config · tokens · sessions · memory · backups")]
+        S["Duties & signals<br/>scheduled prompts · change monitors"] --> A
+    end
+    A -->|"prompts"| M["Model provider you choose<br/>Bedrock in your account · OpenAI-compatible · local"]
 ```
-install.sh                      one-line installer (wraps the Hermes source installer, installs the kerux CLI)
-bin/kerux                       CLI: init | apply-profile | connect | doctor | status | backup | upgrade | secrets | heartbeat
-profile/                        the Kerux agent profile applied on top of Hermes (SOUL.md, hardened config, skills)
-connectors/                     connector catalog (one directory per connector, connector.yaml + optional skill)
-deploy/aws/                     CloudFormation template + EC2 user-data bootstrap
-docs/                           plan, architecture, quickstart, Slack app, AWS, connectors, security, operations
-scripts/                        rename.sh, lint.sh
-tests/                          schema tests for the connector catalog
+
+Everything a person sees says Kerux. Details and what deliberately keeps the engine's name: [`docs/architecture.md`](docs/architecture.md).
+
+## Proactive: duties and signals
+
+```bash
+kerux blueprint add standup-digest   --channel C0123ABCDEF --at 09:15 --tz Europe/London
+kerux blueprint add pr-review-nudges --channel C0123ABCDEF --args "--repo acme/api --repo acme/web"
+kerux blueprint add incident-watch   --channel C0123ABCDEF --args "--region eu-west-1"
+kerux blueprint add personal-digest  --channel U0123ABCDEF            # a private morning DM
 ```
+
+A duty runs on a schedule. A signal runs a cheap monitor every tick and wakes the agent only when the monitor's
+output changes, so an unchanged tick costs nothing and says nothing. Monitors are stdlib Python with one rule:
+byte-stable output. → [`docs/automations.md`](docs/automations.md)
+
+## Yours
+
+Nothing phones home: no analytics, usage statistics, crash reports or version pings — the only traffic is what
+you configured (Slack, your model provider, your connectors). And every behaviour is a file meant to be edited:
+the persona (`SOUL.md`), access policy, connector recipes, blueprints, skills, the deployment scripts, even the
+name (`scripts/rename.sh`). Fork it, keep your changes, or send them back — your call.
+→ [`PRIVACY.md`](PRIVACY.md) · [`docs/customizing.md`](docs/customizing.md) · [Why self-host?](docs/why-self-host.md)
 
 ## Documentation
 
-- [Implementation plan](docs/PLAN.md) — phases, tasks, decisions, release blockers
-- [Architecture](docs/architecture.md)
-- [Quickstart](docs/quickstart.md) · [Slack app setup](docs/slack-app.md) · [AWS deployment](docs/aws-deployment.md) · [Local hosting (laptop · SSD · home box)](docs/local-hosting.md)
-- [Connectors](docs/connectors.md) · [Automations](docs/automations.md) · [Network: Tailscale (design)](docs/network-tailscale.md) · [IDE access (ACP)](docs/ide-access.md) · [Workspaces (design)](docs/workspaces.md) · [Security](docs/security.md) · [Operations](docs/operations.md)
-- [Slack as the control surface](docs/slack-control.md) — status card, Allow button for newcomers, blueprints, slash policy
-- [Make it yours](docs/customizing.md) · [Privacy](PRIVACY.md)
+- [Quickstart](docs/quickstart.md) · [Slack app setup](docs/slack-app.md) · [AWS deployment](docs/aws-deployment.md) · [Local hosting](docs/local-hosting.md)
+- [Slack as the control surface](docs/slack-control.md) · [Connectors](docs/connectors.md) · [Automations](docs/automations.md)
+- [Security](docs/security.md) · [Operations](docs/operations.md) · [Architecture](docs/architecture.md)
+- [IDE access (ACP)](docs/ide-access.md) · [Network: Tailscale (design)](docs/network-tailscale.md) · [Workspaces (design)](docs/workspaces.md)
+- [Implementation plan](docs/PLAN.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
-## Relationship to Hermes Agent
+## Built on Hermes Agent
 
-Kerux pins a released version of Hermes Agent (see [`kerux.lock`](kerux.lock)) and configures it through its
-public CLI and config surface. Operators only type `kerux`: every verb (`kerux service install`, `kerux restart`, `kerux model`,
-`kerux backup`/`kerux restore`, `kerux test <connector>`, `kerux manifest`) wraps the corresponding engine command, and
-`kerux engine <args>` reaches the engine CLI directly. Chat-facing text is branded through the engine's own locale
-overlay (`lib/brand_locale.py`), so nothing in Hermes is patched. Hermes Agent is MIT-licensed by Nous
-Research; see [`NOTICE`](NOTICE).
+Kerux pins a released version of [Hermes Agent](https://github.com/NousResearch/hermes-agent) (MIT, Nous Research;
+see [`kerux.lock`](kerux.lock) and [`NOTICE`](NOTICE)) and configures it through its public CLI and config surface — nothing is
+forked or patched. Operators only type `kerux`; `kerux engine <args>` reaches the engine CLI when you need it.
 
-## License
+## Name and license
 
+*Kerux* (κῆρυξ) is Ancient Greek for "herald". Rename the whole project in one command: `scripts/rename.sh <newname>`.
 Apache-2.0 — see [`LICENSE`](LICENSE).

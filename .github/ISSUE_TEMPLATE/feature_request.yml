@@ -1,0 +1,32 @@
+name: Feature request
+description: Something Kerux should do, or do differently.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do in Slack or on the host, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: |
+        How should it work? If the engine already exposes the behaviour through its CLI or config, say so —
+        Kerux prefers driving that over adding code.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered
+  - type: checkboxes
+    id: fit
+    attributes:
+      label: Fit
+      options:
+        - label: It keeps deny-by-default and approval-before-write intact (or explains why not)
+        - label: It adds no telemetry, analytics or phone-home of any kind
+        - label: I would be willing to open a pull request for this

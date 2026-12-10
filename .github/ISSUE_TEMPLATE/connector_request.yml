@@ -1,0 +1,30 @@
+name: Connector request
+description: A system Kerux should be able to read from (and, with approval, write to).
+labels: [connector]
+body:
+  - type: input
+    id: system
+    attributes:
+      label: System
+      placeholder: e.g. Linear, PagerDuty, Snowflake
+    validations:
+      required: true
+  - type: input
+    id: server
+    attributes:
+      label: MCP server you would use
+      description: Package, image or repository and the version you tested; official or well-maintained preferred.
+  - type: textarea
+    id: readonly
+    attributes:
+      label: Read-only tool set
+      description: Which of the server's tools only read? Kerux ships every connector with a read-only tool filter.
+  - type: textarea
+    id: credential
+    attributes:
+      label: Narrowest credential
+      description: The token/role that answers questions without being able to change anything.
+  - type: textarea
+    id: questions
+    attributes:
+      label: Three questions a teammate would ask it
