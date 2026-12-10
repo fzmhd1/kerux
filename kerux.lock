@@ -18,4 +18,4 @@ HERMES_COMMIT=
 HERMES_INSTALL_URL=https://hermesagent.com/install.sh
 
 # Kerux release ("main" or "X.Y.Z-dev" on development checkouts; the exact version on a tagged release).
-KERUX_VERSION=0.1.0
+KERUX_VERSION=0.2.0-dev
